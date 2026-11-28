@@ -19,6 +19,20 @@ extension TerminalWindowController {
             return GhosttyVersion.mismatch(version: v)
         }) {}
 
+        // The daemon's libghostty-vt (#112): same pin, same runtime-patch marker, from the same
+        // build-ghosttykit.sh run. The app doesn't link vt, so it asks the dealer-daemon binary.
+        t.step("ghostty: dealer-daemon's libghostty-vt is the pinned commit with the runtime-patch marker", nil, {
+            switch GhosttyVersion.daemonVtVersion() {
+            case .failure(let e): return "\(e)"
+            case .success(let v):
+                if GhosttyVersion.commit(of: v) == nil {
+                    print("  (skipped: libghostty-vt version \"\(v)\" records no commit)")
+                    return nil
+                }
+                return GhosttyVersion.mismatch(version: v, library: "libghostty-vt")
+            }
+        }) {}
+
         t.step("ghostty: the pin compiled into the app equals scripts/ghostty.version", nil, {
             guard let file = GhosttyVersion.sourcePin() else { return "can't read scripts/ghostty.version next to the sources" }
             return file == GhosttyVersion.pinnedCommit ? nil
@@ -39,6 +53,10 @@ extension TerminalWindowController {
             if !(GhosttyVersion.mismatch(version: "1.4.0+83fb95624b04", pin: pin, marker: "dealer.1")?.contains("runtime patch") ?? false) { problems.append("stock missed") }
             if GhosttyVersion.mismatch(version: "1.4.0-dealer.2+83fb95624b04", pin: pin, marker: "dealer.1") == nil { problems.append("old patch level missed") }
             if !(GhosttyVersion.mismatch(version: "1.4.0-dealer.1+243f7df7c131", pin: pin, marker: "dealer.1")?.contains("pinned to") ?? false) { problems.append("other commit missed") }
+            // libghostty-vt's own version (#112): `0.1.0-<marker>+<commit>`.
+            if GhosttyVersion.mismatch(version: "0.1.0-dealer.1+83fb95624b04", pin: pin, marker: "dealer.1", library: "libghostty-vt") != nil { problems.append("vt flagged") }
+            if !(GhosttyVersion.mismatch(version: "0.1.0+83fb95624b04", pin: pin, marker: "dealer.1", library: "libghostty-vt")?.hasPrefix("libghostty-vt is") ?? false) { problems.append("stock vt missed") }
+            if GhosttyVersion.mismatch(version: "0.1.0-dealer.1+deadbeef1234", pin: pin, marker: "dealer.1", library: "libghostty-vt") == nil { problems.append("other vt commit missed") }
             return problems.isEmpty ? nil : problems.joined(separator: "; ")
         }) {}
 

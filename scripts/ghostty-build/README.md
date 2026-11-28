@@ -67,8 +67,9 @@ following `CSI c`. Dealer couldn't answer it in time from the app side.
   so `ghostty_action_u` keeps its size. A patched library works with Swift code that predates it.
   Swift that uses the tag needs the patched header.
 - **Marker:** `build-ghosttykit.sh` always passes `-Dversion-string=X.Y.Z-<marker>+<pin12>`
-  (`1.4.0-dealer.1+83fb95624b04`). `check-ghostty.sh` and the app (`GhosttyVersion.runtimeMarker`,
-  banner) require it, so a stock library at the pinned commit fails the check instead of quietly
+  (`1.4.0-dealer.1+83fb95624b04`), and `-Dlib-version-string=0.1.0-<marker>+<pin12>` to the
+  libghostty-vt build in the same tree (#112). `check-ghostty.sh`, the self-test and the app
+  (`GhosttyVersion.runtimeMarker`, banner; GhosttyKit only) require it, so a stock library at the pinned commit fails the check instead of quietly
   lacking OSC 7501. The pre-release part only makes Ghostty's `release_channel` `tip`, which seeds
   nothing but `auto-update-channel` (Sparkle, unused). Never put the marker after the hash:
   `GhosttyVersion.commit(of:)` would then see no commit, and the banner would stay silent.
@@ -95,8 +96,11 @@ following `CSI c`. Dealer couldn't answer it in time from the app side.
 
 ```sh
 DEVELOPER_DIR=/Library/Developer/CommandLineTools scripts/build-ghosttykit.sh --out /tmp/gk
-scripts/check-ghostty.sh /tmp/gk/GhosttyKit.xcframework
+scripts/check-ghostty.sh /tmp/gk/GhosttyKit.xcframework /tmp/gk/GhosttyVt.xcframework
 ```
+
+The same run builds libghostty-vt (`GhosttyVt.xcframework`, for dealer-daemon, #112) in the same
+patched tree; it needs no metallib and no Xcode either.
 
 Then build Dealer against it and run the self-test (see CLAUDE.md). To compare with the stock
 build steps, run `--no-patch --out /tmp/gk-stock` with Xcode selected. The metallib embedded in both is

@@ -1,9 +1,10 @@
 #!/bin/sh
-# Builds GhosttyKit.xcframework from a Ghostty checkout and copies it into vendor/.
+# Builds GhosttyKit.xcframework (the app's libghostty) and GhosttyVt.xcframework (libghostty-vt,
+# for dealer-daemon, #112) from one patched Ghostty tree, and copies both into vendor/.
 #
 # Usage: scripts/build-ghosttykit.sh [options] [path/to/ghostty]
 #   --ghostty PATH   Ghostty checkout (same as the positional argument or $GHOSTTY_SRC)
-#   --out DIR        where to put GhosttyKit.xcframework (default: <repo>/vendor)
+#   --out DIR        where to put both xcframeworks and ghostty-resources (default: <repo>/vendor)
 #   --any-version    build even if the checkout isn't at the commit in scripts/ghostty.version
 #   --dry-run        resolve everything and print what would run; don't build or copy
 #   --no-patch       skip the #42 build patch (Ghostty's stock build), which needs full Xcode + its
@@ -13,14 +14,15 @@
 # By default this needs only zig and the Command Line Tools: Ghostty is built from a temporary
 # clone with Dealer's patch and a precompiled shader library (scripts/ghostty-build/README.md).
 # Dealer's runtime patch (OSC 7501 program status, #89) is always applied in that clone, never in
-# your checkout, and the library is stamped `X.Y.Z-<marker>+<hash12>` (marker in
-# scripts/ghostty-build/runtime.version), which check-ghostty.sh and the app require.
+# your checkout, and both libraries are stamped `X.Y.Z-<marker>+<hash12>` (marker in
+# scripts/ghostty-build/runtime.version), which check-ghostty.sh, the self-test and the app require.
 #
 # The checkout is found in this order: --ghostty / positional / $GHOSTTY_SRC, then a `ghostty`
 # directory next to this repo (next to the main checkout too, when run from a git worktree),
 # then an interactive prompt if stdin is a terminal.
 #
-# Environment: GHOSTTY_SRC (checkout), ZIG (zig binary to use).
+# Environment: GHOSTTY_SRC (checkout), ZIG (zig binary to use), DEVELOPER_DIR (for the vt build;
+# default: the Command Line Tools when they're installed).
 set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,7 +43,7 @@ while [ $# -gt 0 ]; do
     --dry-run|-n) DRY=1; shift ;;
     --no-patch) NOPATCH=1; shift ;;
     --compile-metallib) COMPILE_METALLIB=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) GHOSTTY=$1; shift ;;
   esac
@@ -55,9 +57,10 @@ die() { echo "error: $*" >&2; exit 1; }
 program_status_init dealer-build ghosttykit
 TREE=
 STAGE=
+VT_STAGE=
 cleanup() {
   st=$?
-  rm -rf ${STAGE:+"$STAGE"} ${TREE:+"$TREE"}
+  rm -rf ${STAGE:+"$STAGE"} ${VT_STAGE:+"$VT_STAGE"} ${TREE:+"$TREE"}
   program_status_exit $st
 }
 trap cleanup EXIT
@@ -213,7 +216,7 @@ echo "ghostty: $GHOSTTY @ $HEAD"
 if [ $NOPATCH = 1 ]; then echo "build:   $SRC, stock build steps (needs Xcode)"
 else echo "build:   $SRC + -Dmetallib (no Xcode needed)"; fi
 echo "zig:     $ZIG ($HAVE)"
-echo "output:  $OUT/GhosttyKit.xcframework"
+echo "output:  $OUT/GhosttyKit.xcframework, $OUT/GhosttyVt.xcframework"
 # The xcframework build also installs Ghostty's resources (shell integration, themes, terminfo)
 # under the install prefix. A fresh prefix keeps stale files from older builds out of them and
 # leaves the checkout's own zig-out alone; the framework itself always goes to macos/.
@@ -230,24 +233,99 @@ VERSION_STRING="$ZON_VERSION-$MARKER+$SHORT"
 VERSION_FLAG="-Dversion-string=$VERSION_STRING"
 echo "version: $VERSION_STRING"
 BUILD="\"$ZIG\" build -p \"$STAGE\" -Demit-xcframework=true -Dxcframework-target=native -Demit-macos-app=false -Doptimize=ReleaseFast $VERSION_FLAG $EXTRA"
+
+# libghostty-vt (#110, #112), for dealer-daemon: a second zig build in the same patched tree, so
+# the daemon's headless terminal and the app's surfaces come from identical sources (they must
+# agree on the snapshot format). It has its own version, `lib_version` in build.zig (0.1.0), and
+# gets the same `-<marker>+<hash12>` stamp through -Dlib-version-string; without it the library
+# says only `0.1.0-dev`. -Demit-xcframework=false must be explicit: in lib-vt mode it defaults
+# to "xcodebuild is on PATH", which would build a universal (and iOS) xcframework through Xcode.
+# DEVELOPER_DIR points it at the Command Line Tools (#110's tested setup) unless you set one.
+VT_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/ghostty-vt-prefix.XXXXXX")  # removed by cleanup
+LIB_VERSION=$(git -C "$GHOSTTY" show "$HEAD:build.zig" | sed -n 's/^const lib_version = "\([0-9][0-9.]*\).*/\1/p' | head -1)
+[ -n "$LIB_VERSION" ] || die "can't read lib_version from build.zig at $HEAD"
+VT_VERSION_STRING="$LIB_VERSION-$MARKER+$SHORT"
+VT_DEVELOPER_DIR=${DEVELOPER_DIR:-}
+if [ -z "$VT_DEVELOPER_DIR" ] && [ -d /Library/Developer/CommandLineTools ]; then
+  VT_DEVELOPER_DIR=/Library/Developer/CommandLineTools
+fi
+echo "vt:      $VT_VERSION_STRING${VT_DEVELOPER_DIR:+ (DEVELOPER_DIR=$VT_DEVELOPER_DIR)}"
+VT_BUILD="${VT_DEVELOPER_DIR:+DEVELOPER_DIR=\"$VT_DEVELOPER_DIR\" }\"$ZIG\" build -p \"$VT_STAGE\" -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast -Dlib-version-string=$VT_VERSION_STRING"
 if [ $DRY = 1 ]; then
   echo "dry run, would run in $SRC:"
   echo "  $BUILD"
+  echo "  $VT_BUILD"
   echo "  then replace $OUT/GhosttyKit.xcframework with <that tree>/macos/GhosttyKit.xcframework"
+  echo "  (module map moved to Headers/GhosttyKit/module.modulemap),"
+  echo "  $OUT/GhosttyVt.xcframework with one wrapped from <vt prefix>/{lib/libghostty-vt.a,include/ghostty}"
   echo "  and $OUT/ghostty-resources/{ghostty,terminfo} with <prefix>/share/{ghostty,terminfo}"
-  program_status done "GhosttyKit: dry run" "would build $VERSION_STRING"
+  program_status done "GhosttyKit: dry run" "would build $VERSION_STRING and vt $VT_VERSION_STRING"
   exit 0
 fi
 
 program_status working "GhosttyKit: zig build" "$VERSION_STRING; this takes several minutes"
 (cd "$SRC" && eval "$BUILD")
-program_status working "GhosttyKit: installing the framework" "$OUT/GhosttyKit.xcframework"
+program_status working "libghostty-vt: zig build" "$VT_VERSION_STRING; this takes a few minutes"
+(cd "$SRC" && eval "$VT_BUILD")
+[ -f "$VT_STAGE/lib/libghostty-vt.a" ] && [ -f "$VT_STAGE/include/ghostty/vt.h" ] \
+  || die "the vt build installed no lib/libghostty-vt.a or include/ghostty/vt.h under $VT_STAGE"
+
+# Both libraries are built before either is installed, so a failed build leaves vendor/ as it was.
+program_status working "GhosttyKit: installing the frameworks" "$OUT"
 mkdir -p "$OUT"
-# In a git worktree vendor/GhosttyKit.xcframework is usually a symlink to the main checkout's copy.
+# In a git worktree vendor/*.xcframework are usually symlinks to another checkout's copies.
 # rm on the link path (no trailing slash) removes only the link, never the framework it points to.
 rm -rf "$OUT/GhosttyKit.xcframework"
 cp -R "$SRC/macos/GhosttyKit.xcframework" "$OUT/"
+# Module maps live in Headers/<Module>/ (#110, #112): SwiftPM's build system copies every binary
+# target's Headers/ into one include/ directory, so two top-level module.modulemap files collide
+# ("Multiple commands produce …/include/module.modulemap"). GhosttyKit's names its one header
+# (`header`, not `umbrella header`, which would claim the whole shared include/ and warn about
+# every vt header in it).
+for h in "$OUT/GhosttyKit.xcframework"/*/Headers; do
+  [ -f "$h/ghostty.h" ] || die "no ghostty.h in $h"
+  rm -f "$h/module.modulemap"
+  mkdir -p "$h/GhosttyKit"
+  cat > "$h/GhosttyKit/module.modulemap" <<'MAP'
+// Written by scripts/build-ghosttykit.sh (#112). In a subdirectory, with `header` rather than
+// `umbrella header`, so it can share SwiftPM's include/ directory with GhosttyVt's module map.
+module GhosttyKit {
+    header "../ghostty.h"
+    export *
+}
+MAP
+done
 echo "$OUT/GhosttyKit.xcframework updated"
+
+# GhosttyVt.xcframework: the static library and headers, wrapped by hand like the #42 writer does
+# (no xcodebuild). The slice is named after the archive's own architectures (native: arm64 here).
+VT="$OUT/GhosttyVt.xcframework"
+ARCHS=$(lipo -archs "$VT_STAGE/lib/libghostty-vt.a")
+SLICE="macos-$(printf %s "$ARCHS" | tr ' ' _)"
+rm -rf "$VT"
+mkdir -p "$VT/$SLICE/Headers/GhosttyVt"
+cp "$VT_STAGE/lib/libghostty-vt.a" "$VT/$SLICE/"
+cp -R "$VT_STAGE/include/ghostty" "$VT/$SLICE/Headers/"
+cat > "$VT/$SLICE/Headers/GhosttyVt/module.modulemap" <<'MAP'
+// Written by scripts/build-ghosttykit.sh (#112). In a subdirectory so it can share SwiftPM's
+// include/ directory with GhosttyKit's module map. dealer-daemon only: never link it into the app.
+module GhosttyVt {
+    umbrella header "../ghostty/vt.h"
+    export *
+}
+MAP
+ARCH_XML=$(for a in $ARCHS; do printf '<string>%s</string>' "$a"; done)
+cat > "$VT/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>AvailableLibraries</key><array><dict>
+<key>BinaryPath</key><string>libghostty-vt.a</string><key>HeadersPath</key><string>Headers</string>
+<key>LibraryIdentifier</key><string>$SLICE</string><key>LibraryPath</key><string>libghostty-vt.a</string>
+<key>SupportedArchitectures</key><array>$ARCH_XML</array><key>SupportedPlatform</key><string>macos</string>
+</dict></array><key>CFBundlePackageType</key><string>XFWK</string><key>XCFrameworkFormatVersion</key><string>1.0</string>
+</dict></plist>
+PLIST
+echo "$VT updated ($ARCHS)"
 
 # Ghostty's resources from the same build (#41): bundle.sh ships them in Dealer.app, and the
 # self-test reads them from vendor/. ghostty-commit stamps the commit they came from (checked by
@@ -261,5 +339,5 @@ cp -R "$STAGE/share/ghostty" "$RES/ghostty"
 cp -R "$STAGE/share/terminfo" "$RES/terminfo"
 echo "$HEAD" > "$RES/ghostty-commit"
 echo "$RES updated ($(du -sh "$RES" | cut -f1))"
-"$REPO/scripts/check-ghostty.sh" "$OUT/GhosttyKit.xcframework" || true
-program_status done "GhosttyKit built" "$VERSION_STRING in $OUT"
+"$REPO/scripts/check-ghostty.sh" "$OUT/GhosttyKit.xcframework" "$VT" || true
+program_status done "GhosttyKit and libghostty-vt built" "$VERSION_STRING in $OUT"

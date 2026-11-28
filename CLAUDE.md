@@ -12,6 +12,14 @@ The GitHub repo is `jonsmithers/dealer`.
   then a sibling `../ghostty` (of the main checkout too, so it works from worktrees), then a prompt.
   A new git worktree doesn't have the framework; symlink `vendor/GhosttyKit.xcframework` from the
   main checkout instead of rebuilding.
+- **On the `server` branch (persistent panes, #107; a temporary note until the user merges
+  `server` into `master`):** `vendor/` lives in the integration worktree, `dealer-wt/server/vendor`,
+  not the main checkout (which stays on `master` with its own `vendor/`). It holds
+  `GhosttyKit.xcframework`, `GhosttyVt.xcframework` and `ghostty-resources`, built there with
+  `scripts/build-ghosttykit.sh --out ~/git/dealer-wt/server/vendor` (pass `--ghostty` a
+  `git clone --shared` at the pin if your checkout isn't at it). A new worktree off `server`
+  symlinks all three from there:
+  `mkdir -p vendor && for f in GhosttyKit.xcframework GhosttyVt.xcframework ghostty-resources; do ln -sfn ~/git/dealer-wt/server/vendor/$f vendor/$f; done`.
 - The same run writes `vendor/ghostty-resources/{ghostty,terminfo}` (shell integration, themes,
   terminfo; ~2.5 MB, git-ignored) plus a `ghostty-commit` stamp, from a fresh install prefix (#41).
   `bundle.sh` copies them into `Contents/Resources` (it warns and bundles without them if missing),
@@ -44,9 +52,27 @@ The GitHub repo is `jonsmithers/dealer`.
   compares with the file), so a stock library at the pinned commit counts as a mismatch. Change the
   patch → bump the marker in both places → rebuild `vendor/`. Details and removal:
   `scripts/ghostty-build/README.md`, "Runtime patch".
-  - To check by hand without touching `vendor/`, run `scripts/check-ghostty.sh <path/to/GhosttyKit.xcframework>`.
+  - To check by hand without touching `vendor/`, run `scripts/check-ghostty.sh <path/to/X.xcframework …>`
+    (no argument: both frameworks in `vendor/`).
     The script only greps the `.a`, so a temp dir holding a small fake `*/libghostty*.a` with a
-    `1.4.0-dealer.1+<hash>` string is enough to fake a mismatch.
+    `1.4.0-dealer.1+<hash>` string (`0.1.0-dealer.1+<hash>` in a `GhosttyVt.xcframework`) is
+    enough to fake a mismatch.
+- **libghostty-vt (#110, #112)** is `vendor/GhosttyVt.xcframework`, for `dealer-daemon` only.
+  `build-ghosttykit.sh` builds it in the same patched temp clone as GhosttyKit, as a second
+  `zig build -Demit-lib-vt=true -Demit-xcframework=false` (the `false` must be explicit, or it
+  builds through `xcodebuild` when Xcode is installed) under `DEVELOPER_DIR` = the Command Line
+  Tools, stamped `-Dlib-version-string=0.1.0-<marker>+<hash12>` (`0.1.0` is `lib_version` in
+  Ghostty's `build.zig`), and wraps the `.a` and `include/ghostty` itself. The pin layers cover it:
+  `check-ghostty.sh` (so `bundle.sh`) checks both frameworks, and the self-test runs
+  `.build/<cfg>/dealer-daemon version` (vt's `ghostty_build_info`) and checks its line. The
+  banner is GhosttyKit's only: the app never links vt.
+  - **GhosttyKit and vt clash** (duplicate UBSan symbols at link time, redefined `GHOSTTY_KEY_*`
+    in C), so no target links both: the app has GhosttyKit, `DealerDaemon` GhosttyVt, and
+    `DealerDaemonProtocol` (what both share) neither.
+  - **Module maps sit in `Headers/<Module>/module.modulemap`**, which the script writes: SwiftPM
+    copies every binary target's `Headers/` into one `include/`, so two top-level maps collide
+    ("Multiple commands produce …/include/module.modulemap"). GhosttyKit's says
+    `header "../ghostty.h"`, not `umbrella header` (an umbrella claims the shared `include/`).
 - **No Xcode needed (#42):** building `vendor/` needs zig 0.17 and the Command Line Tools only; full
   Xcode is needed just to regenerate the shader library when Ghostty's shaders change. How it works,
   pin bumps and removal: `scripts/ghostty-build/README.md`.
@@ -61,7 +87,18 @@ The GitHub repo is `jonsmithers/dealer`.
   before `GhosttyRuntime.start()` (as `InheritedEnvironment`, `GhosttyResources` and
   `ControlServer.start()` do), pass per-pane variables through `Pane.childEnvironment`, and in the
   self-test use `GhosttyRuntime.configFileOverride` rather than a runtime `XDG_CONFIG_HOME`.
-- `swift build` compiles the code; `scripts/bundle.sh [debug|release]` produces `build/Dealer.app`.
+- `swift build` compiles the code (`Dealer` and `dealer-daemon`); `scripts/bundle.sh [debug|release]`
+  produces `build/Dealer.app`, with the daemon at `Contents/MacOS/dealer-daemon`.
+- **Signing (#112):** `bundle.sh` signs ad-hoc unless `DEALER_CODESIGN_IDENTITY` names a
+  code-signing identity in your keychain (a SHA-1 or a substring of its name; it checks before
+  building and fails clearly when none matches). Inner code first: the daemon with hardened
+  runtime (`--options runtime`, identifier `dev.smithers.dealer.daemon`), then the bundle as
+  before. A real identity is what lets #114's peer check pin a certificate. Without a Developer
+  ID, make a self-signed one once: Keychain Access › Certificate Assistant › Create a
+  Certificate…, a name such as "Dealer Local", Identity Type "Self Signed Root", Certificate
+  Type "Code Signing". Then `security find-identity -p codesigning` lists it, and
+  `DEALER_CODESIGN_IDENTITY="Dealer Local" scripts/bundle.sh` uses it (the first signing may ask
+  for keychain access; "Always Allow"). Check with `codesign -dv --verbose=2 build/Dealer.app`.
 - **Scripts report their progress with OSC 7501 (#89)** through `scripts/lib/program-status.sh`
   (sourced; POSIX sh and zsh): `build-ghosttykit.sh` (app `dealer-build`), `bundle.sh`
   (`dealer-bundle`) and `record-demo.sh` (`dealer-demo`) show `working` per phase on the pane's

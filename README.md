@@ -119,7 +119,7 @@ The self-test fails on a mismatch, and at launch the app shows a red banner if t
 Ghostty isn't the pinned one.
 
 ```sh
-scripts/build-ghosttykit.sh      # once: builds GhosttyKit.xcframework and ghostty-resources into vendor/
+scripts/build-ghosttykit.sh      # once: builds GhosttyKit.xcframework, GhosttyVt.xcframework and ghostty-resources into vendor/
 scripts/bundle.sh                # swift build + wraps build/Dealer.app (release by default; `debug` for a debug build)
 open build/Dealer.app            # run it
 ```
