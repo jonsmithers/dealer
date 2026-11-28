@@ -159,7 +159,8 @@ The GitHub repo is `jonsmithers/dealer`.
   starts or joins the user's real daemon, so test normal launches only with a temp
   `DEALER_DAEMON_DIR` (plus temp `DEALER_SESSION_FILE` and `XDG_CONFIG_HOME`), and kill the daemon
   you started by pid (it outlives the app by design). `scripts/test-persist-relaunch.sh` does all
-  that. Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes".
+  that (~20 s; it quits through `NSRunningApplication.terminate`, i.e. `applicationShouldTerminate`,
+  and removes the default `dealer.sock` it may have taken when no Dealer of the user's was running). Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes".
 - **Real Claude Code runs:** never against the user's `~/.claude`. Set `CLAUDE_CONFIG_DIR` to a
   scratch directory; auth still works, and transcripts land there instead of
   `~/.claude/projects`. Pre-set `hasCompletedOnboarding` and the project's
