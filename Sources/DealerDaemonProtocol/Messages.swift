@@ -1,0 +1,419 @@
+// The JSON bodies of DealerDaemonProtocol's frames (#114). docs/daemon-protocol.md lists them.
+// New optional fields are compatible both ways (JSONDecoder ignores unknown keys and leaves a
+// missing optional nil); anything else bumps `DaemonWire.protocolVersion`.
+
+import Foundation
+
+public typealias DaemonPaneID = UInt64
+
+// MARK: - Handshake
+
+public struct DaemonHello: Codable, Sendable {
+    public var magic: String
+    public var protocolVersion: UInt32
+    /// Who is calling, for the daemon's log: "Dealer", "dealer", "selftest".
+    public var client: String
+    public init(client: String) {
+        magic = DaemonWire.magic
+        protocolVersion = DaemonWire.protocolVersion
+        self.client = client
+    }
+}
+
+public struct DaemonWelcome: Codable, Sendable {
+    public var protocolVersion: UInt32
+    /// Random per connection, never zero. Every EVENT frame on this connection carries it.
+    public var nonce: UInt64
+    public var daemonPID: Int32
+    /// libghostty-vt's version string, `0.1.0-<marker>+<commit>` (#112).
+    public var vtVersion: String
+    /// Whether peers' code signatures are checked: "enforced", or "off" with why.
+    public var signatureCheck: String
+    public init(protocolVersion: UInt32, nonce: UInt64, daemonPID: Int32, vtVersion: String, signatureCheck: String) {
+        self.protocolVersion = protocolVersion
+        self.nonce = nonce
+        self.daemonPID = daemonPID
+        self.vtVersion = vtVersion
+        self.signatureCheck = signatureCheck
+    }
+}
+
+public struct DaemonReject: Codable, Sendable, Error {
+    /// "protocol" (unsupported version), "magic", "peer" (uid or signature check), "handshake".
+    public var reason: String
+    public var message: String
+    public var supportedVersions: [UInt32]?
+    public init(reason: String, message: String, supportedVersions: [UInt32]? = nil) {
+        self.reason = reason
+        self.message = message
+        self.supportedVersions = supportedVersions
+    }
+}
+
+// MARK: - Launch plan and terminal settings
+
+/// What to run, as libghostty computed it for a surface (#111's `ghostty_launch_plan_s`; #113
+/// wraps the C struct in the app's `LaunchPlan`, #115 maps that to this). The environment holds
+/// the user's secrets: it travels on the Unix socket only, and the daemon never logs it or
+/// writes it to disk.
+public struct DaemonLaunchPlan: Codable, Sendable, Equatable {
+    /// argv[0] is the executable (`/usr/bin/login` on macOS). Without a slash it is searched in
+    /// the daemon's PATH, as Ghostty searches its own.
+    public var argv: [String]
+    /// "KEY=VALUE", the child's whole environment.
+    public var env: [String]
+    /// nil: inherit the daemon's (its home directory). Dropped when inaccessible, like Ghostty.
+    public var cwd: String?
+    /// Raw bytes the daemon writes to the pty once, right after the spawn. Never again on attach.
+    public var initialInput: Data
+    /// Keep the pane and its "Process exited" screen after the child exits.
+    public var waitAfterCommand: Bool
+    /// `abnormal-command-exit-runtime`: an exit this soon shows the failed-to-launch screen.
+    /// Runtime alone decides (`login` hides the exit status on macOS, #111).
+    public var abnormalExitMs: UInt32
+    /// RLIMIT_NOFILE to restore in the child (Ghostty raised its own), or nil to leave it.
+    public var nofile: DaemonNofile?
+
+    public init(argv: [String], env: [String], cwd: String? = nil, initialInput: Data = Data(),
+                waitAfterCommand: Bool = false, abnormalExitMs: UInt32 = 250, nofile: DaemonNofile? = nil) {
+        self.argv = argv
+        self.env = env
+        self.cwd = cwd
+        self.initialInput = initialInput
+        self.waitAfterCommand = waitAfterCommand
+        self.abnormalExitMs = abnormalExitMs
+        self.nofile = nofile
+    }
+}
+
+public struct DaemonNofile: Codable, Sendable, Equatable {
+    public var cur: UInt64
+    public var max: UInt64
+    public init(cur: UInt64, max: UInt64) { self.cur = cur; self.max = max }
+}
+
+/// A terminal's grid, as #108's `resize_cb` reports it: cells, and the whole grid in pixels
+/// (0 when unknown).
+public struct DaemonGridSize: Codable, Sendable, Equatable, CustomStringConvertible {
+    public var cols: UInt16
+    public var rows: UInt16
+    public var widthPx: UInt32
+    public var heightPx: UInt32
+    public init(cols: UInt16, rows: UInt16, widthPx: UInt32 = 0, heightPx: UInt32 = 0) {
+        self.cols = cols
+        self.rows = rows
+        self.widthPx = widthPx
+        self.heightPx = heightPx
+    }
+    public var description: String { "\(cols)x\(rows)" }
+}
+
+/// A color as "rrggbb" on the wire.
+public struct DaemonRGB: Codable, Sendable, Equatable {
+    public var r: UInt8, g: UInt8, b: UInt8
+    public init(_ r: UInt8, _ g: UInt8, _ b: UInt8) { self.r = r; self.g = g; self.b = b }
+    public init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        let hex = s.hasPrefix("#") ? String(s.dropFirst()) : s
+        guard hex.count == 6, let v = UInt32(hex, radix: 16) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "bad color \(s)"))
+        }
+        r = UInt8(v >> 16 & 0xff); g = UInt8(v >> 8 & 0xff); b = UInt8(v & 0xff)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(String(format: "%02x%02x%02x", r, g, b))
+    }
+}
+
+public enum DaemonColorScheme: String, Codable, Sendable { case light, dark }
+
+/// The app's colors. The daemon's terminal answers OSC 4/10/11/12 and CSI ? 996 n from them.
+public struct DaemonTheme: Codable, Sendable, Equatable {
+    public var foreground: DaemonRGB?
+    public var background: DaemonRGB?
+    public var cursor: DaemonRGB?
+    /// 256 entries, or nil for libghostty's built-in palette.
+    public var palette: [DaemonRGB]?
+    public var scheme: DaemonColorScheme
+    public init(foreground: DaemonRGB? = nil, background: DaemonRGB? = nil, cursor: DaemonRGB? = nil,
+                palette: [DaemonRGB]? = nil, scheme: DaemonColorScheme = .dark) {
+        self.foreground = foreground
+        self.background = background
+        self.cursor = cursor
+        self.palette = palette
+        self.scheme = scheme
+    }
+}
+
+/// What only the app knows: focus and visibility. The daemon answers queries (DSR ?998,
+/// mode 1004/2033 enables) from these. It never sends a report when they change: the app's
+/// surface sends those as input (#108).
+public struct DaemonViewState: Codable, Sendable, Equatable {
+    public var focused: Bool
+    public var visible: Bool
+    public init(focused: Bool, visible: Bool) { self.focused = focused; self.visible = visible }
+}
+
+/// A mode's reset default, as the app's surface has it (`ghostty_mode_new(mode, ansi)`).
+/// Grapheme clustering (`grapheme-width-method = unicode`) is DEC mode 2027.
+public struct DaemonModeDefault: Codable, Sendable, Equatable {
+    public var mode: UInt16
+    public var ansi: Bool
+    public var value: Bool
+    public init(mode: UInt16, ansi: Bool = false, value: Bool) { self.mode = mode; self.ansi = ansi; self.value = value }
+}
+
+/// How the daemon's headless terminal is set up, so its parser and its query answers match the
+/// app's surface (#108, #109).
+public struct DaemonTerminalConfig: Codable, Sendable, Equatable {
+    public var size: DaemonGridSize
+    /// `scrollback-limit` in bytes; nil keeps libghostty-vt's default.
+    public var scrollbackBytes: Int?
+    public var modeDefaults: [DaemonModeDefault]
+    /// "block", "bar", "underline" or "block_hollow" (`cursor-style`); nil: block.
+    public var cursorStyle: String?
+    /// `cursor-style-blink`; nil leaves libghostty-vt's default.
+    public var cursorBlink: Bool?
+    public var theme: DaemonTheme
+    public var view: DaemonViewState
+    /// The XTVERSION answer without the DCS wrapper, "ghostty <version>" as the app reports it.
+    public var xtversion: String
+    /// `enquiry-response`.
+    public var enquiryResponse: String
+    /// `title-report`: answer CSI 21 t.
+    public var titleReport: Bool
+    /// `clipboard-write` isn't `deny`: DA1 lists feature 52, as Ghostty does.
+    public var clipboardWriteAllowed: Bool
+    /// Answered to XTGETTCAP TN.
+    public var terminfoName: String
+
+    public init(size: DaemonGridSize, scrollbackBytes: Int? = nil, modeDefaults: [DaemonModeDefault] = [],
+                cursorStyle: String? = nil, cursorBlink: Bool? = nil, theme: DaemonTheme = DaemonTheme(),
+                view: DaemonViewState = DaemonViewState(focused: false, visible: false),
+                xtversion: String = "", enquiryResponse: String = "", titleReport: Bool = false,
+                clipboardWriteAllowed: Bool = true, terminfoName: String = "xterm-ghostty") {
+        self.size = size
+        self.scrollbackBytes = scrollbackBytes
+        self.modeDefaults = modeDefaults
+        self.cursorStyle = cursorStyle
+        self.cursorBlink = cursorBlink
+        self.theme = theme
+        self.view = view
+        self.xtversion = xtversion
+        self.enquiryResponse = enquiryResponse
+        self.titleReport = titleReport
+        self.clipboardWriteAllowed = clipboardWriteAllowed
+        self.terminfoName = terminfoName
+    }
+}
+
+// MARK: - Requests and replies
+
+public enum DaemonOp: String, Codable, Sendable {
+    // Any connection that hasn't attached:
+    case allocateIDs = "allocate_ids", spawn, list, kill, status, text, attach
+    // An attached connection, about its own pane (sent with id 0: no reply):
+    case resize, theme, view, detach
+}
+
+/// One request. `id` is the caller's; the reply echoes it. 0 asks for no reply (resize, theme,
+/// view and input are fire-and-forget on an attached connection).
+public struct DaemonRequest: Codable, Sendable {
+    public var id: UInt32
+    public var op: DaemonOp
+    public var pane: DaemonPaneID?
+    public var count: Int?
+    public var plan: DaemonLaunchPlan?
+    public var terminal: DaemonTerminalConfig?
+    public var size: DaemonGridSize?
+    public var theme: DaemonTheme?
+    public var view: DaemonViewState?
+    public init(id: UInt32, op: DaemonOp, pane: DaemonPaneID? = nil, count: Int? = nil,
+                plan: DaemonLaunchPlan? = nil, terminal: DaemonTerminalConfig? = nil,
+                size: DaemonGridSize? = nil, theme: DaemonTheme? = nil, view: DaemonViewState? = nil) {
+        self.id = id
+        self.op = op
+        self.pane = pane
+        self.count = count
+        self.plan = plan
+        self.terminal = terminal
+        self.size = size
+        self.theme = theme
+        self.view = view
+    }
+}
+
+public struct DaemonError: Codable, Sendable, Error, CustomStringConvertible {
+    /// "bad_request", "no_such_pane", "exited" (`exit` set), "spawn_failed", "not_attached",
+    /// "attached" (this connection already streams a pane), "internal".
+    public var code: String
+    public var message: String
+    public var exit: DaemonExit?
+    public init(_ code: String, _ message: String, exit: DaemonExit? = nil) {
+        self.code = code
+        self.message = message
+        self.exit = exit
+    }
+    public var description: String { "\(code): \(message)" }
+}
+
+public struct DaemonReply: Codable, Sendable {
+    public var id: UInt32
+    public var error: DaemonError?
+    public var ids: [DaemonPaneID]?
+    public var pane: DaemonPaneID?
+    public var panes: [DaemonPaneInfo]?
+    public var status: DaemonStatus?
+    public var text: String?
+    /// attach: how many SNAPSHOT bytes follow, before any OUTPUT or EVENT.
+    public var snapshotBytes: Int?
+    /// attach: the grid the snapshot was taken at.
+    public var size: DaemonGridSize?
+    public init(id: UInt32) { self.id = id }
+}
+
+public struct DaemonExit: Codable, Sendable, Equatable {
+    /// The exit status, or 128 + the signal (as a shell reports it).
+    public var exitCode: UInt32
+    public var signal: Int32?
+    public var runtimeMs: UInt64
+    /// `runtimeMs <= abnormalExitMs`: the failed-to-launch screen is showing.
+    public var abnormal: Bool
+    public init(exitCode: UInt32, signal: Int32?, runtimeMs: UInt64, abnormal: Bool) {
+        self.exitCode = exitCode
+        self.signal = signal
+        self.runtimeMs = runtimeMs
+        self.abnormal = abnormal
+    }
+}
+
+/// OSC 9;4. `state`: "remove", "set", "error", "indeterminate", "pause".
+public struct DaemonProgress: Codable, Sendable, Equatable {
+    public var state: String
+    /// 0...100, or nil when the report had none.
+    public var percent: Int?
+    public init(state: String, percent: Int?) { self.state = state; self.percent = percent }
+}
+
+/// One OSC 7501 report (#89), as libghostty-vt decoded it. `state`: "idle", "working", "done",
+/// "blocked", "error", "clear"; `kind`: "", "permission", "question", "auth".
+public struct DaemonProgramStatus: Codable, Sendable, Equatable {
+    public var state: String
+    public var kind: String
+    public var progress: Int?
+    public var id: String
+    public var app: String
+    public var title: String
+    public var message: String
+    public init(state: String, kind: String, progress: Int?, id: String, app: String, title: String, message: String) {
+        self.state = state
+        self.kind = kind
+        self.progress = progress
+        self.id = id
+        self.app = app
+        self.title = title
+        self.message = message
+    }
+}
+
+public struct DaemonProcessInfo: Codable, Sendable, Equatable {
+    /// The pty's foreground process group (`tcgetpgrp`), 0 when unknown.
+    public var foregroundPID: Int32
+    /// Its executable's name, when it could be read.
+    public var foregroundName: String?
+    /// The pty slave's path, `/dev/ttysNNN`.
+    public var tty: String
+    public init(foregroundPID: Int32, foregroundName: String?, tty: String) {
+        self.foregroundPID = foregroundPID
+        self.foregroundName = foregroundName
+        self.tty = tty
+    }
+}
+
+public struct DaemonPaneInfo: Codable, Sendable {
+    public var id: DaemonPaneID
+    /// The spawned child (the `login` wrapper on macOS), 0 once exited.
+    public var pid: Int32
+    public var size: DaemonGridSize
+    public var title: String
+    public var pwd: String
+    public var process: DaemonProcessInfo
+    public var progress: DaemonProgress?
+    /// The program-status records (#89), at most 256, by the spec's rules.
+    public var programStatus: [DaemonProgramStatus]
+    /// The shell is at its prompt (OSC 133), as far as the daemon's terminal knows.
+    public var atPrompt: Bool
+    public var attached: Bool
+    public var exit: DaemonExit?
+    /// Wall-clock start, ms since 1970.
+    public var startedAtMs: UInt64
+    public init(id: DaemonPaneID, pid: Int32, size: DaemonGridSize, title: String, pwd: String, process: DaemonProcessInfo,
+                progress: DaemonProgress?, programStatus: [DaemonProgramStatus], atPrompt: Bool, attached: Bool,
+                exit: DaemonExit?, startedAtMs: UInt64) {
+        self.id = id
+        self.pid = pid
+        self.size = size
+        self.title = title
+        self.pwd = pwd
+        self.process = process
+        self.progress = progress
+        self.programStatus = programStatus
+        self.atPrompt = atPrompt
+        self.attached = attached
+        self.exit = exit
+        self.startedAtMs = startedAtMs
+    }
+}
+
+public struct DaemonStatus: Codable, Sendable {
+    public var daemonPID: Int32
+    public var protocolVersion: UInt32
+    public var vtVersion: String
+    public var panes: Int
+    public var clients: Int
+    public var exitWithClient: Bool
+    public var signatureCheck: String
+    /// The highest pane id ever handed out (persisted).
+    public var lastPaneID: DaemonPaneID
+    /// What the daemon read about the caller: its pid (from the audit token) and, when the
+    /// signature could be read, its signing identifier.
+    public var peerPID: Int32
+    public var peerIdentifier: String?
+    public init(daemonPID: Int32, protocolVersion: UInt32, vtVersion: String, panes: Int, clients: Int, exitWithClient: Bool,
+                signatureCheck: String, lastPaneID: DaemonPaneID, peerPID: Int32, peerIdentifier: String?) {
+        self.daemonPID = daemonPID
+        self.protocolVersion = protocolVersion
+        self.vtVersion = vtVersion
+        self.panes = panes
+        self.clients = clients
+        self.exitWithClient = exitWithClient
+        self.signatureCheck = signatureCheck
+        self.lastPaneID = lastPaneID
+        self.peerPID = peerPID
+        self.peerIdentifier = peerIdentifier
+    }
+}
+
+// MARK: - Events
+
+/// An EVENT frame. In stream order with OUTPUT: an event follows the output chunk that caused it.
+public struct DaemonEventMessage: Codable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case resized, title, pwd, progress, programStatus = "program_status", process, exited
+        /// You were more than the daemon's limit behind and are cut off; reattach for a snapshot.
+        case overflow
+        /// Another connection attached to this pane; this one is closed.
+        case replaced
+    }
+    public var nonce: UInt64
+    public var type: Kind
+    public var size: DaemonGridSize?
+    public var title: String?
+    public var pwd: String?
+    public var progress: DaemonProgress?
+    public var programStatus: DaemonProgramStatus?
+    public var process: DaemonProcessInfo?
+    public var exit: DaemonExit?
+    public init(nonce: UInt64, type: Kind) { self.nonce = nonce; self.type = type }
+}

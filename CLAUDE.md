@@ -148,6 +148,13 @@ The GitHub repo is `jonsmithers/dealer`.
   **Before you stop, kill every Dealer you started**, including after an interrupted or timed-out
   run (a hung self-test keeps its shells and GPU memory). Keep the PIDs somewhere you can find
   them again, and check `ps -p <pid>` for each.
+- **dealer-daemon (#114, `docs/daemon-protocol.md`):** never start, connect to or kill the user's
+  real daemon (`~/Library/Application Support/Dealer/daemon`). Tests use `DaemonPaths.temporary()`
+  and `--exit-with-client`, so closing the connection ends the daemon and its shells; reap it
+  (it's your child) and kill it by pid if it hangs. Its log holds lifecycle lines only: never log
+  terminal contents or a launch plan's environment (the user's secrets), and never write either to
+  disk. `DEALER_SELFTEST_ONLY=daemon:` runs the section (~2 s, self-contained);
+  `DEALER_SELFTEST_DAEMON_DEBUG=1` keeps the daemons' logs in `$TMPDIR` and prints the query replies.
 - **Real Claude Code runs:** never against the user's `~/.claude`. Set `CLAUDE_CONFIG_DIR` to a
   scratch directory; auth still works, and transcripts land there instead of
   `~/.claude/projects`. Pre-set `hasCompletedOnboarding` and the project's
