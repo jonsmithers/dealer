@@ -6,6 +6,8 @@ import GhosttyKit
 final class SurfaceView: NSView, NSTextInputClient {
     private(set) var surface: ghostty_surface_t?
     weak var pane: Pane?
+    /// The daemon side of a remote surface (#113), nil for a local pty.
+    private(set) var remote: RemoteSurfaceIO?
 
     var pwd: String?
     var onTitle: ((String) -> Void)?
@@ -28,45 +30,26 @@ final class SurfaceView: NSView, NSTextInputClient {
     /// `command` replaces the shell (`dealer create --command`); the pane closes when it exits.
     /// `input` is written to the pty once the shell starts, as if typed (ghostty's `input` config;
     /// session restore's agent resume, #93). It replaces any `input` the ghostty config sets.
-    init(workingDirectory: String?, env: [String: String] = [:], command: String? = nil, input: String? = nil) {
+    /// With `remote` (#113) the surface has no pty: its program runs elsewhere and talks to it
+    /// through `remote`, which this view keeps until it frees the surface. Then `command`, `env`,
+    /// the directory and `input` are the plan's business (`LaunchPlan`), not the surface's.
+    init(workingDirectory: String?, env: [String: String] = [:], command: String? = nil, input: String? = nil,
+         remote: RemoteSurfaceIO? = nil) {
+        self.remote = remote
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         registerForDraggedTypes(Array(Self.dropTypes))  // #51, SurfaceView+Drop.swift
         pwd = workingDirectory
 
-        var cfg = ghostty_surface_config_new()
-        cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
-        cfg.platform = ghostty_platform_u(macos: ghostty_platform_macos_s(nsview: Unmanaged.passUnretained(self).toOpaque()))
-        cfg.userdata = Unmanaged.passUnretained(self).toOpaque()
-        cfg.scale_factor = Double(NSScreen.main?.backingScaleFactor ?? 2)
-        cfg.context = GHOSTTY_SURFACE_CONTEXT_SPLIT
-
-        // ghostty copies these during ghostty_surface_new, so they only need to outlive the call.
-        let cEnv = env.map { (strdup($0.key), strdup($0.value)) }
-        defer { cEnv.forEach { free($0.0); free($0.1) } }
-        var envVars = cEnv.map { ghostty_env_var_s(key: $0.0, value: $0.1) }
-        cfg.env_var_count = envVars.count
-
-        let cCommand = command.map { strdup($0) }
-        defer { cCommand.map { free($0) } }
-        cfg.command = UnsafePointer(cCommand ?? nil)
-        let cInput = input.map { strdup($0) }
-        defer { cInput.map { free($0) } }
-        cfg.initial_input = UnsafePointer(cInput ?? nil)
-
-        let make: () -> ghostty_surface_t? = {
-            envVars.withUnsafeMutableBufferPointer { buf in
-                cfg.env_vars = buf.count > 0 ? buf.baseAddress : nil
-                return ghostty_surface_new(GhosttyRuntime.shared.app, &cfg)
-            }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        surface = Self.withConfig(workingDirectory: workingDirectory, env: env, command: command,
+                                  input: remote == nil ? input : nil) { cfg in
+            cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
+            cfg.platform = ghostty_platform_u(macos: ghostty_platform_macos_s(nsview: me))
+            cfg.userdata = me
+            guard let remote else { return ghostty_surface_new(GhosttyRuntime.shared.app, &cfg) }
+            return remote.withConfig(&cfg) { ghostty_surface_new(GhosttyRuntime.shared.app, &$0) }
         }
-        if let wd = workingDirectory, FileManager.default.fileExists(atPath: wd) {
-            surface = wd.withCString { p in
-                cfg.working_directory = p
-                return make()
-            }
-        } else {
-            surface = make()
-        }
+        remote?.attach(surface)
         // A conditional `theme = light:…,dark:…` follows the macOS appearance (#33).
         if let surface { ghostty_surface_set_color_scheme(surface, GhosttyRuntime.shared.colorScheme) }
         // Start occluded (#53): the layout unoccludes the panes it shows. A pane created out of
@@ -79,10 +62,46 @@ final class SurfaceView: NSView, NSTextInputClient {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// The surface config for these options, valid only inside `body` (ghostty copies what it needs
+    /// during the call). Shared by `init` and `LaunchPlan` (#111), so a plan matches the surface.
+    static func withConfig<T>(workingDirectory: String?, env: [String: String], command: String?, input: String?,
+                              _ body: (inout ghostty_surface_config_s) -> T) -> T {
+        var cfg = ghostty_surface_config_new()
+        cfg.scale_factor = Double(NSScreen.main?.backingScaleFactor ?? 2)
+        cfg.context = GHOSTTY_SURFACE_CONTEXT_SPLIT
+
+        let cEnv = env.map { (strdup($0.key), strdup($0.value)) }
+        defer { cEnv.forEach { free($0.0); free($0.1) } }
+        var envVars = cEnv.map { ghostty_env_var_s(key: $0.0, value: $0.1) }
+        cfg.env_var_count = envVars.count
+
+        let cCommand = command.map { strdup($0) }
+        defer { cCommand.map { free($0) } }
+        cfg.command = UnsafePointer(cCommand ?? nil)
+        let cInput = input.map { strdup($0) }
+        defer { cInput.map { free($0) } }
+        cfg.initial_input = UnsafePointer(cInput ?? nil)
+
+        func make() -> T {
+            envVars.withUnsafeMutableBufferPointer { buf in
+                cfg.env_vars = buf.count > 0 ? buf.baseAddress : nil
+                return body(&cfg)
+            }
+        }
+        if let wd = workingDirectory, FileManager.default.fileExists(atPath: wd) {
+            return wd.withCString { p in
+                cfg.working_directory = p
+                return make()
+            }
+        }
+        return make()
+    }
+
     deinit {
         windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
         LiveObjects.remove(.surfaceView)
         if let surface {
+            remote?.detach()  // no feed may run during or after the free
             ghostty_surface_free(surface)
             LiveObjects.remove(.ghosttySurface)
         }
@@ -94,6 +113,7 @@ final class SurfaceView: NSView, NSTextInputClient {
     func freeSurface() {
         guard let s = surface else { return }
         surface = nil
+        remote?.detach()
         ghostty_surface_free(s)
         LiveObjects.remove(.ghosttySurface)
     }

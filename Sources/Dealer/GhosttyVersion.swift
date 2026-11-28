@@ -10,11 +10,12 @@ enum GhosttyVersion {
 
     /// Must equal `scripts/ghostty-build/runtime.version`; the self-test enforces that. The
     /// pre-release tag build-ghosttykit.sh stamps on a library built with Dealer's runtime patch
-    /// (#89: OSC 7501 reaches us as GHOSTTY_ACTION_PROGRAM_STATUS). A stock library at the pinned
-    /// commit lacks it, and gets the banner.
-    static let runtimeMarker = "dealer.1"
+    /// (#89: OSC 7501 reaches us as GHOSTTY_ACTION_PROGRAM_STATUS; #113, `dealer.2`: remote
+    /// surfaces, initial snapshots, the launch plan). A stock library at the pinned commit, or one
+    /// with an older patch level, lacks it, and gets the banner.
+    static let runtimeMarker = "dealer.2"
 
-    /// The version libghostty was built with: `1.4.0-dealer.1+83fb95624b04` from
+    /// The version libghostty was built with: `1.4.0-dealer.2+83fb95624b04` from
     /// build-ghosttykit.sh (version, runtime-patch marker, commit). Ghostty's own build records
     /// `1.3.2-main-+243f7df7c` (git describe) off a tag and a bare `1.4.0` at one.
     static var linked: String {

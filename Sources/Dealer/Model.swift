@@ -236,11 +236,12 @@ final class Pane {
         return "shell"
     }
 
-    init(workingDirectory: String?, command: String? = nil, input: String? = nil) {
+    /// `remote` (#113): the pane's program runs elsewhere (see `RemoteSurfaceIO`).
+    init(workingDirectory: String?, command: String? = nil, input: String? = nil, remote: RemoteSurfaceIO? = nil) {
         id = Pane.nextID
         Pane.nextID += 1
         surface = SurfaceView(workingDirectory: workingDirectory ?? Demo.workingDirectory, env: Pane.childEnvironment(id),
-                              command: command, input: input)
+                              command: command, input: input, remote: remote)
         view = PaneView()
         surface.pane = self
         view.pane = self

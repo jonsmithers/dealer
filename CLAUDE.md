@@ -43,7 +43,7 @@ The GitHub repo is `jonsmithers/dealer`.
   source tree via `#filePath`); and at launch the app logs the mismatch and shows a dismissible red
   banner (`GhosttyVersionBannerView`) in all build configs. A library built without git metadata
   records no commit and only gets a warning. `build-ghosttykit.sh` always passes
-  `-Dversion-string=X.Y.Z-<marker>+<hash12>` (`1.4.0-dealer.1+83fb95624b04`; #85, #89).
+  `-Dversion-string=X.Y.Z-<marker>+<hash12>` (`1.4.0-dealer.2+83fb95624b04`; #85, #89, #113).
 - **Dealer carries a runtime patch to Ghostty (#89)**, `scripts/ghostty-build/<pin12>.runtime.patch`:
   OSC 7501 (program status) reaches `ghostty.h` as `GHOSTTY_ACTION_PROGRAM_STATUS` (the last tag,
   so the ABI is unchanged), and libghostty answers its support query. The script applies it in its
@@ -52,6 +52,12 @@ The GitHub repo is `jonsmithers/dealer`.
   compares with the file), so a stock library at the pinned commit counts as a mismatch. Change the
   patch → bump the marker in both places → rebuild `vendor/`. Details and removal:
   `scripts/ghostty-build/README.md`, "Runtime patch".
+  - **Since `dealer.2` (#113) it also carries remote surfaces** for persistent panes: a termio
+    backend with no pty (`io_mode`, `io_write_cb`/`io_resize_cb`, `ghostty_surface_io_feed`,
+    `_io_exited`, `_io_set_process_info`), `initial_snapshot` (GHOSTSNP), and
+    `ghostty_surface_launch_plan`. `ghostty_surface_config_s` grew at its end, so Swift must always
+    build against the header vendored with the library it links. Swift side: `RemoteSurfaceIO`,
+    `LaunchPlan` (see `Sources/Dealer/CLAUDE.md`); tests: `DEALER_SELFTEST_ONLY='remote surface:'`.
   - To check by hand without touching `vendor/`, run `scripts/check-ghostty.sh <path/to/X.xcframework …>`
     (no argument: both frameworks in `vendor/`).
     The script only greps the `.a`, so a temp dir holding a small fake `*/libghostty*.a` with a

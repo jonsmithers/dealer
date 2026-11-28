@@ -1,29 +1,113 @@
-Dealer's runtime patch to Ghostty, for Ghostty v1.4.0, 83fb95624b0439ee660c2679b43b38c8b63769cd (#89).
-OSC 7501 (Program Status Protocol) reaches the embedder. Ghostty parses and validates OSC 7501
-(src/terminal/osc/parsers/program_status.zig), but its app runtime drops it ("Unimplemented" in
-termio's stream handler). Applied by scripts/build-ghosttykit.sh to a temporary clone, never to your
-checkout; the library is then stamped with the marker in runtime.version. See README.md.
+Dealer's runtime patch to Ghostty, for Ghostty v1.4.0, 83fb95624b0439ee660c2679b43b38c8b63769cd
+(#89, #113; marker dealer.2). Applied by scripts/build-ghosttykit.sh to a temporary clone, never to
+your checkout, after the #42 build patch; the library is then stamped with the marker in
+runtime.version. See README.md, "Runtime patch".
 
-One line per hunk:
-- ghostty.h (struct): ghostty_action_program_status_s, the report body (data, len), 16 bytes, so
-  ghostty_action_u keeps its 24-byte size.
-- ghostty.h (union): its member, last.
-- ghostty.h (tag): GHOSTTY_ACTION_PROGRAM_STATUS, appended last so every other tag keeps its value.
-- Surface.zig: the program_status surface message becomes the apprt action.
-- action.zig (field), action.zig (key, last), action.zig (ProgramStatus): the action and its C value.
-- gtk application.zig: listed as unimplemented.
-- apprt/surface.zig: program_status surface message, a WriteReq like pwd_change.
-- stream_handler.zig (dispatch): stop ignoring .program_status.
-- stream_handler.zig (fullReset): RIS sends an empty body, which no program can send (the parser
-  requires `state`), so the embedder can tell a full reset from a program's own `state=clear`.
-- stream_handler.zig (programStatus): answers the support query on the read thread, before the reply
-  to a following CSI c is queued, with Ghostty's query_reply; passes a report's validated body on.
+1. OSC 7501 (Program Status Protocol) reaches the embedder (#89). Ghostty parses and validates it
+   (src/terminal/osc/parsers/program_status.zig), but its app runtime drops it.
+2. Remote surfaces (#113, from the #108, #109 and #111 spikes), for persistent panes (#107): a
+   surface whose program runs elsewhere (Dealer's daemon), started from a Ghostty snapshot, and the
+   launch plan the daemon spawns.
+
+By file:
+- ghostty.h: ghostty_action_program_status_s, its union member and GHOSTTY_ACTION_PROGRAM_STATUS,
+  all last (#89; ghostty_action_u keeps its 24-byte size). ghostty_surface_io_mode_e and the io
+  callbacks; io_mode/io_write_cb/io_resize_cb/io_userdata and initial_snapshot/_len appended to
+  ghostty_surface_config_s (older fields keep their offsets); ghostty_launch_plan_s; the exports
+  ghostty_surface_launch_plan, ghostty_launch_plan_free, ghostty_surface_io_feed,
+  ghostty_surface_io_exited, ghostty_surface_io_set_process_info.
+- action.zig, apprt/surface.zig, gtk application.zig: the program_status action and surface
+  message (#89; gtk lists it as unimplemented).
+- termio/Remote.zig (new): the remote backend. queueWrite -> write_cb (with Exec's LNM rule),
+  resize -> resize_cb, no thread or child, writes stop once exited, process info as pushed.
+- termio/backend.zig, termio.zig: `remote` beside every `exec` arm (the exec lines are untouched).
+- stream_handler.zig: #89's dispatch, fullReset and support-query answer. On a remote surface
+  messageWriter drops every reply in an exhaustive switch over termio.Message (a new upstream tag
+  fails to compile until sorted); kitty clipboard write statuses and tmux control-mode commands go
+  through alwaysMessageWriter; CSI 21 t isn't forwarded.
+- Termio.zig: ThreadEnterState is pub (the plan resolves `input` with it); the remote flag; no
+  configured input on a remote surface (the daemon writes the plan's once); an initial snapshot is
+  decoded in init in place of Terminal.init (READY and all history, before any thread), with this
+  surface's config defaults and scrollback limits re-applied, the pwd normalized from a file:// URL
+  to a path, and the continuation replayed once into the surface's stream.
+- Options.zig: initial_snapshot.
+- Surface.zig: #89's program_status action. execConfig (init's command and env block, shared with
+  the launch plan); the remote backend when the apprt surface asks for it (remoteIo, a comptime
+  check so other apprts compile); the snapshot passed to Termio and its title and pwd reported to
+  the apprt; childExited writes and shows nothing on a remote surface (the daemon draws the exit
+  message); the `.remote` arm of childExitedAbnormally.
+- Exec.zig: launchPlan, Subprocess.init's argv/envp/cwd without a pty or a fork.
+- embedded.zig: the new Options fields; surfaceConfig (init's options half, shared with the plan);
+  termioEnv (defaultTermioEnv without a surface); the snapshot carried through init only; the
+  exports.
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 9a12b9cad..55a825815 100644
+index 9a12b9cad..c3844806b 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
-@@ -686,6 +686,13 @@ typedef enum {
+@@ -499,6 +499,24 @@ typedef union {
+   ghostty_platform_ios_s ios;
+ } ghostty_platform_u;
+ 
++// Dealer (#108, #113): remote I/O. The surface has no pty: the program runs
++// elsewhere (Dealer's daemon). Output comes in through ghostty_surface_io_feed,
++// input and pty resizes go out through these callbacks, which run on the
++// surface's termio thread and must never block (buffer instead). The surface
++// writes no replies to the program's queries (the other side's terminal does),
++// except clipboard replies (OSC 52 reads, kitty OSC 5522), tmux control-mode
++// commands and the reports this side originates (focus, 2031, 2033, 2048, the
++// form feed of a clear). In this mode command, env_vars, working_directory and
++// initial_input are ignored; wait_after_command still decides whether the
++// surface stays after ghostty_surface_io_exited.
++typedef enum {
++  GHOSTTY_SURFACE_IO_EXEC = 0,
++  GHOSTTY_SURFACE_IO_REMOTE = 1,
++} ghostty_surface_io_mode_e;
++typedef void (*ghostty_surface_io_write_cb)(void*, const uint8_t*, size_t);
++typedef void (*ghostty_surface_io_resize_cb)(void*, uint16_t cols, uint16_t rows,
++                                             uint32_t width_px, uint32_t height_px);
++
+ typedef enum {
+   GHOSTTY_SURFACE_CONTEXT_WINDOW = 0,
+   GHOSTTY_SURFACE_CONTEXT_TAB = 1,
+@@ -518,8 +536,36 @@ typedef struct {
+   const char* initial_input;
+   bool wait_after_command;
+   ghostty_surface_context_e context;
++  // Dealer (#108): remote I/O. Appended, so older fields keep their offsets.
++  ghostty_surface_io_mode_e io_mode;
++  ghostty_surface_io_write_cb io_write_cb;
++  ghostty_surface_io_resize_cb io_resize_cb;
++  void* io_userdata;
++  // Dealer (#109): GHOSTSNP bytes to start from; borrowed during
++  // ghostty_surface_new only. NULL/0 starts an empty terminal.
++  const uint8_t* initial_snapshot;
++  size_t initial_snapshot_len;
+ } ghostty_surface_config_s;
+ 
++// Dealer (#111): what ghostty_surface_new would exec for a config, computed without a pty or
++// a fork (termio/Exec.zig's Subprocess.init). Owned by libghostty until
++// ghostty_launch_plan_free; every pointer is valid until then.
++typedef struct {
++  const char* const* argv;     // argc entries, then NULL
++  size_t argc;
++  const char* const* envp;     // "KEY=VALUE", envc entries, then NULL
++  size_t envc;
++  const char* cwd;             // NULL: inherit the spawner's cwd
++  const char* input;           // initial input, raw bytes to write once spawned (may hold NULs)
++  size_t input_len;
++  bool wait_after_command;     // keep the pane after the child exits
++  uint32_t abnormal_exit_ms;   // abnormal-command-exit-runtime
++  uint64_t surface_id;         // the GHOSTTY_SURFACE_ID in envp
++  bool nofile_restore;         // set RLIMIT_NOFILE to these in the child (ghostty raised its own)
++  uint64_t nofile_cur;
++  uint64_t nofile_max;
++} ghostty_launch_plan_s;
++
+ typedef struct {
+   uint16_t columns;
+   uint16_t rows;
+@@ -686,6 +732,13 @@ typedef enum {
    GHOSTTY_INSPECTOR_HIDE,
  } ghostty_action_inspector_e;
  
@@ -37,7 +121,7 @@ index 9a12b9cad..55a825815 100644
  // apprt.action.ExportTerminalIO.C
  typedef struct {
    const char* contents;
-@@ -1016,6 +1023,7 @@ typedef enum {
+@@ -1016,6 +1069,7 @@ typedef enum {
    GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
    GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
    GHOSTTY_ACTION_RESIZE_WINDOW,
@@ -45,7 +129,7 @@ index 9a12b9cad..55a825815 100644
  } ghostty_action_tag_e;
  
  typedef union {
-@@ -1060,6 +1068,7 @@ typedef union {
+@@ -1060,6 +1114,7 @@ typedef union {
    ghostty_action_search_selected_s search_selected;
    ghostty_action_readonly_e readonly;
    ghostty_action_open_config_e open_config;
@@ -53,11 +137,163 @@ index 9a12b9cad..55a825815 100644
  } ghostty_action_u;
  
  typedef struct {
+@@ -1178,12 +1233,24 @@ GHOSTTY_API ghostty_surface_config_s ghostty_surface_config_new();
+ GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
+                                                      const ghostty_surface_config_s*);
+ GHOSTTY_API void ghostty_surface_free(ghostty_surface_t);
++GHOSTTY_API const ghostty_launch_plan_s* ghostty_surface_launch_plan(ghostty_app_t,
++                                                                     const ghostty_surface_config_s*);
++GHOSTTY_API void ghostty_launch_plan_free(const ghostty_launch_plan_s*);
+ GHOSTTY_API void* ghostty_surface_userdata(ghostty_surface_t);
+ GHOSTTY_API ghostty_app_t ghostty_surface_app(ghostty_surface_t);
+ GHOSTTY_API ghostty_surface_config_s ghostty_surface_inherited_config(ghostty_surface_t, ghostty_surface_context_e);
+ GHOSTTY_API void ghostty_surface_update_config(ghostty_surface_t, ghostty_config_t);
+ GHOSTTY_API bool ghostty_surface_needs_confirm_quit(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_process_exited(ghostty_surface_t);
++// Dealer (#108, #113), remote surfaces only (no-ops otherwise):
++// io_feed: program output in. Never on the main thread, one feeder at a time,
++//   and stopped before ghostty_surface_free.
++// io_exited: the program exited (any thread). Same path as a local child's
++//   exit, minus the exit message, which the other side draws.
++// io_set_process_info: what foreground_pid / tty_name return (main thread).
++GHOSTTY_API void ghostty_surface_io_feed(ghostty_surface_t, const uint8_t*, size_t);
++GHOSTTY_API void ghostty_surface_io_exited(ghostty_surface_t, uint32_t exit_code, uint64_t runtime_ms);
++GHOSTTY_API void ghostty_surface_io_set_process_info(ghostty_surface_t, uint64_t pid, const char* tty_name);
+ GHOSTTY_API void ghostty_surface_refresh(ghostty_surface_t);
+ GHOSTTY_API void ghostty_surface_draw(ghostty_surface_t);
+ GHOSTTY_API void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 369bb2399..d6335f4d6 100644
+index 369bb2399..22bade742 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -1120,6 +1120,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+@@ -649,55 +649,49 @@ pub fn init(
+     };
+ 
+     // The command we're going to execute
+-    const command: ?configpkg.Command = command: {
+-        if (app.first) {
+-            if (config.@"initial-command") |command| {
+-                break :command command;
+-            }
+-        }
+-        break :command config.command;
+-    };
++    const command = surfaceCommand(app, config);
+ 
+     // Start our IO implementation
+     // This separate block ({}) is important because our errdefers must
+     // be scoped here to be valid.
+-    {
+-        // Exec.init takes ownership of the env even if it fails, so the
+-        // errdefer for it must not reach past the call.
+-        const env = termio_env: {
+-            var env = rt_surface.defaultTermioEnv() catch |err| env: {
+-                // If an error occurs, we don't want to block surface startup.
+-                log.warn("error getting env map for surface err={}", .{err});
+-                break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+-            };
+-            errdefer env.deinit();
+-
+-            // don't leak GHOSTTY_LOG to any subprocesses
+-            _ = env.orderedRemove("GHOSTTY_LOG");
+-
+-            var buf: [18]u8 = undefined;
+-            try env.put(
+-                "GHOSTTY_SURFACE_ID",
+-                std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+-            );
+-
+-            break :termio_env env;
+-        };
+-
+-        // Initialize our IO backend
+-        var io_exec = try termio.Exec.init(alloc, .{
+-            .command = command,
+-            .env = env,
+-            .env_override = config.env,
+-            .shell_integration = config.@"shell-integration",
+-            .shell_integration_features = config.@"shell-integration-features",
+-            .cursor_blink = config.@"cursor-style-blink",
+-            .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+-            .resources_dir = global.resourcesDir().host(),
+-            .term = config.term,
+-            .rt_pre_exec_info = .init(config),
+-            .rt_post_fork_info = .init(config),
++    //
++    // Dealer (#108): an embedder can ask for the remote backend instead.
++    const remote_io: ?termio.Remote.Config = if (comptime @hasDecl(apprt.runtime.Surface, "remoteIo"))
++        rt_surface.remoteIo()
++    else
++        null;
++    // Dealer (#109): the terminal may start from a snapshot, on either backend.
++    const initial_snapshot: ?[]const u8 = if (@hasField(apprt.runtime.Surface, "initial_snapshot"))
++        rt_surface.initial_snapshot
++    else
++        null;
++    if (remote_io) |cfg| {
++        var io_mailbox = try termio.Mailbox.initSPSC(alloc);
++        errdefer io_mailbox.deinit(alloc);
++        var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
++        errdefer io_config.deinit();
++        try termio.Termio.init(&self.io, alloc, .{
++            .size = size,
++            .full_config = config,
++            .config = io_config,
++            .backend = .{ .remote = .init(cfg) },
++            .mailbox = io_mailbox,
++            .renderer_state = &self.renderer_state,
++            .renderer_wakeup = render_thread.wakeup,
++            .renderer_mailbox = render_thread.mailbox,
++            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
++            .initial_snapshot = initial_snapshot,
+         });
++    } else {
++        // Initialize our IO backend. Dealer (#111): execConfig is shared
++        // with the launch plan, so a plan is what this surface would run.
++        var io_exec = try termio.Exec.init(alloc, try execConfig(
++            alloc,
++            app,
++            rt_surface.defaultTermioEnv(),
++            config,
++            self.id,
++        ));
+         errdefer io_exec.deinit();
+ 
+         // Initialize our IO mailbox
+@@ -718,12 +712,32 @@ pub fn init(
+             .renderer_wakeup = render_thread.wakeup,
+             .renderer_mailbox = render_thread.mailbox,
+             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
++            .initial_snapshot = initial_snapshot,
+         });
+     }
+     // Outside the block, IO has now taken ownership of our temporary state
+     // so we can just defer this and not the subcomponents.
+     errdefer self.io.deinit();
+ 
++    // Dealer (#109): a restored terminal carries its title and pwd, but the
++    // OSCs that set them were parsed elsewhere, so tell the apprt now.
++    if (initial_snapshot != null) {
++        if (config.title == null) if (self.io.terminal.getTitle()) |restored_title| {
++            if (restored_title.len > 0) _ = rt_app.performAction(
++                .{ .surface = self },
++                .set_title,
++                .{ .title = restored_title },
++            ) catch {};
++        };
++        if (self.io.terminal.getPwd()) |restored_pwd| {
++            if (restored_pwd.len > 0) _ = rt_app.performAction(
++                .{ .surface = self },
++                .pwd,
++                .{ .pwd = restored_pwd },
++            ) catch {};
++        }
++    }
++
+     // Report initial cell size on surface creation
+     _ = try rt_app.performAction(
+         .{ .surface = self },
+@@ -1120,6 +1134,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
              },
          },
  
@@ -74,6 +310,108 @@ index 369bb2399..d6335f4d6 100644
 +
          .pwd_change => |w| {
              defer w.deinit();
+ 
+@@ -1294,10 +1319,76 @@ fn selectionScrollTick(self: *Surface) !void {
+     try self.queueRender();
+ }
+ 
++/// The command a new surface runs: initial-command for the app's first
++/// surface, else command. Dealer (#111): shared with execConfig.
++fn surfaceCommand(app: *const App, config: *const configpkg.Config) ?configpkg.Command {
++    if (app.first) {
++        if (config.@"initial-command") |command| {
++            return command;
++        }
++    }
++    return config.command;
++}
++
++/// The exec backend's config for a surface with this config: the command
++/// (initial-command for the app's first surface), the environment and the
++/// rest. `base_env` is the apprt's defaultTermioEnv(). Exec.init owns the
++/// returned env; on error it is freed here. Dealer (#111): shared by init
++/// and the launch plan (ghostty_surface_launch_plan).
++pub fn execConfig(
++    alloc: Allocator,
++    app: *const App,
++    base_env: anyerror!std.process.Environ.Map,
++    config: *const configpkg.Config,
++    id: u64,
++) !termio.Exec.Config {
++    const command = surfaceCommand(app, config);
++
++    const env = termio_env: {
++        var env = base_env catch |err| env: {
++            // If an error occurs, we don't want to block surface startup.
++            log.warn("error getting env map for surface err={}", .{err});
++            break :env global.environMap() catch std.process.Environ.Map.init(alloc);
++        };
++        errdefer env.deinit();
++
++        // don't leak GHOSTTY_LOG to any subprocesses
++        _ = env.orderedRemove("GHOSTTY_LOG");
++
++        var buf: [18]u8 = undefined;
++        try env.put(
++            "GHOSTTY_SURFACE_ID",
++            std.mem.print(&buf, "0x{x:0>16}", .{id}) catch unreachable,
++        );
++
++        break :termio_env env;
++    };
++
++    return .{
++        .command = command,
++        .env = env,
++        .env_override = config.env,
++        .shell_integration = config.@"shell-integration",
++        .shell_integration_features = config.@"shell-integration-features",
++        .cursor_blink = config.@"cursor-style-blink",
++        .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
++        .resources_dir = global.resourcesDir().host(),
++        .term = config.term,
++        .rt_pre_exec_info = .init(config),
++        .rt_post_fork_info = .init(config),
++    };
++}
++
+ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
+     // Mark our flag that we exited immediately
+     self.child_exited = true;
+ 
++    // Dealer (#111, #113): a remote program's exit message (abnormal or not)
++    // is drawn by the other side into its own terminal and arrives here as
++    // output, so this side writes and shows nothing. Staying open after an
++    // abnormal exit, wait-after-command and the close are unchanged.
++    const remote = self.io.backend == .remote;
++
+     // If our runtime was below some threshold then we assume that this
+     // was an abnormal exit and we show an error message.
+     if (info.runtime_ms <= self.config.abnormal_command_exit_runtime_ms) runtime: {
+@@ -1309,6 +1400,7 @@ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
+         }
+ 
+         log.warn("abnormal process exit detected, showing error message", .{});
++        if (remote) return;
+ 
+         // Try and show a GUI message. If it returns true, don't do anything else.
+         if (self.rt_app.performAction(
+@@ -1337,6 +1429,8 @@ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
+     // surface then they will see this message and know the process has
+     // completed.
+     terminal: {
++        if (remote) break :terminal;
++
+         // First try and show a native GUI message.
+         if (self.rt_app.performAction(
+             .{ .surface = self },
+@@ -1386,6 +1480,7 @@ fn childExitedAbnormally(
+     // Build up our command for the error message
+     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
+         .exec => |*exec| exec.subprocess.args,
++        .remote => &.{"(remote)"},
+     });
+     const runtime_str = try alloc.print("{d} ms", .{info.runtime_ms});
  
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
 index 708898e76..936a127bb 100644
@@ -121,6 +459,317 @@ index 708898e76..936a127bb 100644
  /// Terminal IO inspector contents to export. The contents are only valid for
  /// the duration of the action callback.
  pub const ExportTerminalIO = struct {
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 697f0a786..08302c786 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -22,6 +22,8 @@ const CoreSurface = @import("../Surface.zig");
+ const configpkg = @import("../config.zig");
+ const Config = configpkg.Config;
+ const String = @import("../main_c.zig").String;
++const termio = @import("../termio.zig");
++const compat_file = @import("../lib/compat/file.zig");
+ 
+ const log = std.log.scoped(.embedded_window);
+ 
+@@ -454,10 +456,17 @@ pub const Surface = struct {
+     cursor_pos: apprt.CursorPos,
+     inspector: ?*Inspector = null,
+ 
++    /// Dealer (#108): set when the surface runs the remote termio backend.
++    remote_io: ?termio.Remote.Config = null,
++
+     /// The current title of the surface. The embedded apprt saves this so
+     /// that getTitle works without the implementer needing to save it.
+     title: ?[:0]const u8 = null,
+ 
++    /// Dealer (#109): the snapshot bytes from Options, set only while
++    /// the core surface initializes.
++    initial_snapshot: ?[]const u8 = null,
++
+     /// Surface initialization options.
+     pub const Options = extern struct {
+         /// The platform that this surface is being initialized for and
+@@ -499,8 +508,26 @@ pub const Surface = struct {
+ 
+         /// Context for the new surface
+         context: apprt.surface.NewSurfaceContext = .window,
++
++        /// Dealer (#108): 1 = remote I/O (no pty; see termio/Remote.zig).
++        /// Then command, env_vars, working_directory and initial_input are
++        /// ignored (wait_after_command still decides whether the surface
++        /// stays after io_exited), and io_write_cb is required.
++        io_mode: c_int = 0,
++        io_write_cb: ?termio.Remote.WriteFn = null,
++        io_resize_cb: ?termio.Remote.ResizeFn = null,
++        io_userdata: ?*anyopaque = null,
++        /// Dealer (#109): a Ghostty snapshot (GHOSTSNP) to start the
++        /// terminal from. Borrowed for the duration of the call only.
++        initial_snapshot: ?[*]const u8 = null,
++        initial_snapshot_len: usize = 0,
+     };
+ 
++    /// Dealer (#108): read by CoreSurface.init to pick the termio backend.
++    pub fn remoteIo(self: *const Surface) ?termio.Remote.Config {
++        return self.remote_io;
++    }
++
+     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+         self.* = .{
+             .app = app,
+@@ -514,14 +541,52 @@ pub const Surface = struct {
+             .size = .{ .width = 800, .height = 600 },
+             .cursor_pos = .{ .x = -1, .y = -1 },
+         };
++        if (opts.io_mode == 1) self.remote_io = .{
++            .write_cb = opts.io_write_cb orelse return error.RemoteIoNeedsWriteCallback,
++            .resize_cb = opts.io_resize_cb,
++            .userdata = opts.io_userdata,
++        };
+ 
+         // Add ourselves to the list of surfaces on the app.
+         try app.core_app.addSurface(self);
+         errdefer app.core_app.deleteSurface(self);
+ 
++        var config = try surfaceConfig(app, opts);
++        defer config.deinit();
++
++        // The core reads this during init only (#109).
++        self.initial_snapshot = if (opts.initial_snapshot) |ptr|
++            ptr[0..opts.initial_snapshot_len]
++        else
++            null;
++        defer self.initial_snapshot = null;
++
++        // Initialize our surface right away. We're given a view that is
++        // ready to use.
++        try self.core_surface.init(
++            app.core_app.alloc,
++            &config,
++            app.core_app,
++            app,
++            self,
++        );
++        errdefer self.core_surface.deinit();
++
++        // If our options requested a specific font-size, set that.
++        if (opts.font_size != 0) {
++            var font_size = self.core_surface.font_size;
++            font_size.points = opts.font_size;
++            try self.core_surface.setFontSize(font_size);
++        }
++    }
++
++    /// The config for a new surface with these options: the app's config with the options'
++    /// working directory, command, env vars, initial input and wait-after-command applied.
++    /// Dealer (#111): shared by init and the launch plan. The caller deinits it.
++    pub fn surfaceConfig(app: *App, opts: Options) !configpkg.Config {
+         // Shallow copy the config so that we can modify it.
+         var config = try apprt.surface.newConfig(app.core_app, &app.config, opts.context);
+-        defer config.deinit();
++        errdefer config.deinit();
+ 
+         // If we have a working directory from the options then we set it.
+         if (opts.working_directory) |c_wd| {
+@@ -612,23 +677,7 @@ pub const Surface = struct {
+             config.@"wait-after-command" = true;
+         }
+ 
+-        // Initialize our surface right away. We're given a view that is
+-        // ready to use.
+-        try self.core_surface.init(
+-            app.core_app.alloc,
+-            &config,
+-            app.core_app,
+-            app,
+-            self,
+-        );
+-        errdefer self.core_surface.deinit();
+-
+-        // If our options requested a specific font-size, set that.
+-        if (opts.font_size != 0) {
+-            var font_size = self.core_surface.font_size;
+-            font_size.points = opts.font_size;
+-            try self.core_surface.setFontSize(font_size);
+-        }
++        return config;
+     }
+ 
+     pub fn deinit(self: *Surface) void {
+@@ -1214,6 +1263,11 @@ pub const Surface = struct {
+ 
+     pub fn defaultTermioEnv(self: *const Surface) !std.process.Environ.Map {
+         _ = self;
++        return termioEnv();
++    }
++
++    /// defaultTermioEnv without a surface (Dealer #111, the launch plan).
++    pub fn termioEnv() !std.process.Environ.Map {
+         var env = try global.environMap();
+         errdefer env.deinit();
+ 
+@@ -1860,6 +1914,109 @@ pub const CAPI = struct {
+         ptr.app.closeSurface(ptr);
+     }
+ 
++    /// Dealer (#111): ghostty_launch_plan_s.
++    pub const LaunchPlan = extern struct {
++        argv: [*:null]const ?[*:0]const u8,
++        argc: usize,
++        envp: [*:null]const ?[*:0]const u8,
++        envc: usize,
++        cwd: ?[*:0]const u8,
++        input: ?[*]const u8,
++        input_len: usize,
++        wait_after_command: bool,
++        abnormal_exit_ms: u32,
++        surface_id: u64,
++        nofile_restore: bool,
++        nofile_cur: u64,
++        nofile_max: u64,
++    };
++
++    const LaunchPlanBox = struct {
++        c: LaunchPlan,
++        plan: termio.Exec.LaunchPlan,
++    };
++
++    /// What ghostty_surface_new would exec for these options, without a pty or a fork: the
++    /// same surfaceConfig, execConfig and Exec Subprocess.init, so the command, the login
++    /// wrapper, TERM/TERMINFO, shell integration, the config's env, env_vars and the cwd all
++    /// match. Reads the environment snapshot from ghostty_init, like a surface.
++    export fn ghostty_surface_launch_plan(
++        app: *App,
++        opts: *const apprt.Surface.Options,
++    ) ?*const LaunchPlan {
++        const box = launch_plan_(app, opts.*) catch |err| {
++            log.err("error computing launch plan err={}", .{err});
++            return null;
++        };
++        return &box.c;
++    }
++
++    fn launch_plan_(app: *App, opts: apprt.Surface.Options) !*LaunchPlanBox {
++        const alloc = app.core_app.alloc;
++        var config = try Surface.surfaceConfig(app, opts);
++        defer config.deinit();
++
++        // A surface picks its id the same way (Surface.init).
++        const id: u64 = id: {
++            const rng_impl: std.Random.IoSource = .{ .io = global.io() };
++            const rng = rng_impl.interface();
++            while (true) {
++                const candidate = rng.int(u64);
++                if (candidate != 0) break :id candidate;
++            }
++        };
++
++        const box = try alloc.create(LaunchPlanBox);
++        errdefer alloc.destroy(box);
++        box.plan = try termio.Exec.launchPlan(alloc, try CoreSurface.execConfig(
++            alloc,
++            app.core_app,
++            Surface.termioEnv(),
++            &config,
++            id,
++        ));
++        errdefer box.plan.deinit();
++        const aa = box.plan.arena.allocator();
++
++        // The initial input, as Termio.threadEnter queues it once the child starts.
++        var bytes: std.ArrayList(u8) = .empty;
++        if (try termio.Termio.ThreadEnterState.create(alloc, &config)) |state| {
++            defer state.destroy();
++            for (try state.prepareInput()) |item| switch (item) {
++                .string => |v| try bytes.appendSlice(aa, v),
++                .file => |f| {
++                    defer f.close(global.io());
++                    try bytes.appendSlice(aa, try compat_file.readToEndAlloc(f, aa, 10 * 1024 * 1024));
++                },
++            };
++        }
++
++        box.c = .{
++            .argv = box.plan.argv.ptr,
++            .argc = box.plan.argv.len,
++            .envp = box.plan.envp.ptr,
++            .envc = box.plan.envp.len,
++            .cwd = if (box.plan.cwd) |v| v.ptr else null,
++            .input = if (bytes.items.len > 0) bytes.items.ptr else null,
++            .input_len = bytes.items.len,
++            .wait_after_command = config.@"wait-after-command",
++            .abnormal_exit_ms = config.@"abnormal-command-exit-runtime",
++            .surface_id = id,
++            // Command.startPosix restores these in the child (global.rlimits().restore()).
++            .nofile_restore = global.rlimits().nofile != null,
++            .nofile_cur = if (global.rlimits().nofile) |l| @intCast(l.cur) else 0,
++            .nofile_max = if (global.rlimits().nofile) |l| @intCast(l.max) else 0,
++        };
++        return box;
++    }
++
++    export fn ghostty_launch_plan_free(ptr: *const LaunchPlan) void {
++        const box: *LaunchPlanBox = @fieldParentPtr("c", @constCast(ptr));
++        const alloc = box.plan.arena.child_allocator;
++        box.plan.deinit();
++        alloc.destroy(box);
++    }
++
+     /// Returns the userdata associated with the surface.
+     export fn ghostty_surface_userdata(surface: *Surface) ?*anyopaque {
+         return surface.userdata;
+@@ -1899,6 +2056,51 @@ pub const CAPI = struct {
+         return surface.core_surface.child_exited;
+     }
+ 
++    /// Dealer (#108): hand a remote surface the program's output, as Exec's
++    /// read thread does. Any thread but the main one (it can wait on the
++    /// main thread's mailbox drain), one feeder at a time, and never after
++    /// ghostty_surface_free has begun. A no-op on an exec surface.
++    export fn ghostty_surface_io_feed(surface: *Surface, ptr: [*]const u8, len: usize) void {
++        const io = &surface.core_surface.io;
++        if (io.backend != .remote) return;
++        // Exec hands over at most 64 KiB per lock hold; do the same.
++        var rest = ptr[0..len];
++        while (rest.len > 0) {
++            const n = @min(rest.len, 64 * 1024);
++            io.processOutput(rest[0..n]);
++            io.renderer_state.yieldToDemand(global.io());
++            rest = rest[n..];
++        }
++    }
++
++    /// Dealer (#108): the remote program exited. Same path as Exec's
++    /// process watcher (child_exited surface message: wait-after-command,
++    /// close, process_exited, needs_confirm_quit), and writes stop. Any thread.
++    export fn ghostty_surface_io_exited(surface: *Surface, exit_code: u32, runtime_ms: u64) void {
++        const io = &surface.core_surface.io;
++        if (io.backend != .remote) return;
++        io.backend.remote.exited.store(true, .release);
++        _ = io.surface_mailbox.push(.{ .child_exited = .{
++            .exit_code = exit_code,
++            .runtime_ms = runtime_ms,
++        } }, .{ .forever = {} });
++    }
++
++    /// Dealer (#113): the remote program's foreground process (group) and tty
++    /// name, as the embedder learned them, so ghostty_surface_foreground_pid
++    /// and ghostty_surface_tty_name answer for a remote surface too. Main
++    /// thread, like those getters. pid 0 / NULL or "" clear them.
++    export fn ghostty_surface_io_set_process_info(
++        surface: *Surface,
++        pid: u64,
++        tty_name: ?[*:0]const u8,
++    ) void {
++        const io = &surface.core_surface.io;
++        if (io.backend != .remote) return;
++        const name: []const u8 = if (tty_name) |p| std.mem.sliceTo(p, 0) else "";
++        io.backend.remote.setProcessInfo(pid, name);
++    }
++
+     /// Returns true if the surface has a selection.
+     export fn ghostty_surface_has_selection(surface: *Surface) bool {
+         return surface.core_surface.hasSelection();
 diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
 index 08d5d7c30..41fd3239c 100644
 --- a/src/apprt/gtk/class/application.zig
@@ -147,11 +796,628 @@ index 3b1a04d8a..f3542e92c 100644
      /// The terminal encountered a bell character.
      ring_bell,
  
+diff --git a/src/termio.zig b/src/termio.zig
+index b16885109..350f85657 100644
+--- a/src/termio.zig
++++ b/src/termio.zig
+@@ -23,6 +23,7 @@ const message = @import("termio/message.zig");
+ pub const backend = @import("termio/backend.zig");
+ pub const mailbox = @import("termio/mailbox.zig");
+ pub const Exec = @import("termio/Exec.zig");
++pub const Remote = @import("termio/Remote.zig");
+ pub const Options = @import("termio/Options.zig");
+ pub const Termio = @import("termio/Termio.zig");
+ pub const Thread = @import("termio/Thread.zig");
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index df57e0f4f..3bc5cf27d 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -60,6 +60,48 @@ pub fn deinit(self: *Exec) void {
+     self.subprocess.deinit();
+ }
+ 
++/// Dealer (#111): what start() would exec for this config (argv, envp, cwd), computed by the
++/// same Subprocess.init and without a pty or a fork, for a process another program spawns.
++/// The caller still owes what start() does at spawn time: the cwd access check, openpty with
++/// IUTF8, the child's signal reset, setsid and TIOCSCTTY, and the rlimit restore.
++pub const LaunchPlan = struct {
++    arena: ArenaAllocator,
++    argv: [:null]?[*:0]const u8,
++    envp: [:null]?[*:0]const u8,
++    cwd: ?[:0]const u8,
++
++    pub fn deinit(self: *LaunchPlan) void {
++        self.arena.deinit();
++    }
++};
++
++pub fn launchPlan(gpa: Allocator, cfg: Config) !LaunchPlan {
++    var sp = try Subprocess.init(gpa, cfg);
++    defer sp.deinit();
++
++    var arena = ArenaAllocator.init(gpa);
++    errdefer arena.deinit();
++    const alloc = arena.allocator();
++
++    const argv = try alloc.allocSentinel(?[*:0]const u8, sp.args.len, null);
++    for (sp.args, 0..) |arg, i| argv[i] = (try alloc.dupeSentinel(u8, arg, 0)).ptr;
++
++    const env = &sp.env.?;
++    const envp = try alloc.allocSentinel(?[*:0]const u8, env.count(), null);
++    var it = env.iterator();
++    var i: usize = 0;
++    while (it.next()) |pair| : (i += 1) {
++        envp[i] = (try alloc.printSentinel("{s}={s}", .{ pair.key_ptr.*, pair.value_ptr.* }, 0)).ptr;
++    }
++
++    return .{
++        .arena = arena,
++        .argv = argv,
++        .envp = envp,
++        .cwd = if (sp.cwd) |cwd| try alloc.dupeSentinel(u8, cwd, 0) else null,
++    };
++}
++
+ /// Call to initialize the terminal state as necessary for this backend.
+ /// This is called before any termio begins. This should not be called
+ /// after termio begins because it may put the internal terminal state
+diff --git a/src/termio/Options.zig b/src/termio/Options.zig
+index a6bf8c4d4..46a22f9b5 100644
+--- a/src/termio/Options.zig
++++ b/src/termio/Options.zig
+@@ -39,3 +39,7 @@ renderer_mailbox: *renderer.Thread.Mailbox,
+ 
+ /// The mailbox for sending the surface messages.
+ surface_mailbox: apprt.surface.Mailbox,
++
++/// Dealer (#109): GHOSTSNP bytes to start the terminal from instead of an
++/// empty one. Borrowed for the duration of Termio.init only.
++initial_snapshot: ?[]const u8 = null,
+diff --git a/src/termio/Remote.zig b/src/termio/Remote.zig
+new file mode 100644
+index 000000000..6bbdec5bb
+--- /dev/null
++++ b/src/termio/Remote.zig
+@@ -0,0 +1,175 @@
++//! Dealer (#108): a termio backend with no pty and no child process. The
++//! embedder owns the program elsewhere (Dealer's daemon). Output comes in
++//! through `ghostty_surface_io_feed` (Termio.processOutput, the path Exec's
++//! read thread takes), and everything the terminal would write to the pty
++//! (keys, mouse, paste, focus/visibility/color-scheme events, clipboard
++//! replies) goes out through `write_cb`. Pty resizes go out through
++//! `resize_cb`. Both callbacks run on the termio thread.
++//!
++//! Query replies that the stream handler would write (DA, DSR, CPR,
++//! XTVERSION, color and size queries, ...) are dropped by the stream
++//! handler (see `StreamHandler.remote`): the embedder's own terminal on the
++//! other side answers them, in order with the rest of the program's output.
++//! The foreground pid and tty name are pushed by the embedder (#113), and
++//! the exit message is drawn on the other side too (Surface.childExited).
++pub const Remote = @This();
++
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const renderer = @import("../renderer.zig");
++const terminal = @import("../terminal/main.zig");
++const termio = @import("../termio.zig");
++const ProcessInfo = @import("../pty.zig").ProcessInfo;
++
++/// Sync with: ghostty_surface_io_write_cb
++pub const WriteFn = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
++/// Sync with: ghostty_surface_io_resize_cb
++pub const ResizeFn = *const fn (?*anyopaque, u16, u16, u32, u32) callconv(.c) void;
++
++pub const Config = struct {
++    write_cb: WriteFn,
++    resize_cb: ?ResizeFn = null,
++    userdata: ?*anyopaque = null,
++};
++
++config: Config,
++
++/// Set by `ghostty_surface_io_exited` (any thread). Writes stop, like
++/// Exec's after its child exits.
++exited: std.atomic.Value(bool) = .init(false),
++
++/// Dealer (#113): the program's foreground process group and tty, pushed by
++/// the embedder (`ghostty_surface_io_set_process_info`, main thread, like
++/// the getters), so `ghostty_surface_foreground_pid`/`tty_name` answer as
++/// they would for a local pty. 0 / "" until pushed.
++foreground_pid: u64 = 0,
++tty_name_buf: [128:0]u8 = @splat(0),
++tty_name_len: usize = 0,
++
++pub fn init(cfg: Config) Remote {
++    return .{ .config = cfg };
++}
++
++pub fn deinit(self: *Remote) void {
++    _ = self;
++}
++
++pub fn initTerminal(self: *Remote, term: *terminal.Terminal) void {
++    _ = self;
++    _ = term;
++}
++
++pub fn threadEnter(
++    self: *Remote,
++    alloc: Allocator,
++    io: *termio.Termio,
++    td: *termio.Termio.ThreadData,
++) !void {
++    _ = self;
++    _ = alloc;
++    _ = io;
++    td.backend = .{ .remote = .{} };
++}
++
++pub fn threadExit(self: *Remote, td: *termio.Termio.ThreadData) void {
++    _ = self;
++    _ = td;
++}
++
++pub fn focusGained(self: *Remote, td: *termio.Termio.ThreadData, focused: bool) !void {
++    // The focus report itself is written by Termio.focusGained through
++    // queueWrite. Exec only uses this for its termios timer.
++    _ = self;
++    _ = td;
++    _ = focused;
++}
++
++pub fn resize(
++    self: *Remote,
++    grid_size: renderer.GridSize,
++    screen_size: renderer.ScreenSize,
++) !void {
++    const cb = self.config.resize_cb orelse return;
++    cb(
++        self.config.userdata,
++        grid_size.columns,
++        grid_size.rows,
++        screen_size.width,
++        screen_size.height,
++    );
++}
++
++pub fn queueWrite(
++    self: *Remote,
++    alloc: Allocator,
++    td: *termio.Termio.ThreadData,
++    data: []const u8,
++    linefeed: bool,
++) !void {
++    _ = alloc;
++    _ = td;
++    if (self.exited.load(.acquire)) return;
++    if (!linefeed) {
++        self.config.write_cb(self.config.userdata, data.ptr, data.len);
++        return;
++    }
++
++    // Linefeed mode (LNM): \r becomes \r\n, as in Exec.queueWrite.
++    var buf: [1024]u8 = undefined;
++    var n: usize = 0;
++    for (data) |ch| {
++        if (n + 2 > buf.len) {
++            self.config.write_cb(self.config.userdata, &buf, n);
++            n = 0;
++        }
++        buf[n] = ch;
++        n += 1;
++        if (ch == '\r') {
++            buf[n] = '\n';
++            n += 1;
++        }
++    }
++    if (n > 0) self.config.write_cb(self.config.userdata, &buf, n);
++}
++
++pub fn childExitedAbnormally(
++    self: *Remote,
++    gpa: Allocator,
++    t: *terminal.Terminal,
++    exit_code: u32,
++    runtime_ms: u64,
++) !void {
++    // The embedder reports exits; it can say why itself.
++    _ = self;
++    _ = gpa;
++    _ = t;
++    _ = exit_code;
++    _ = runtime_ms;
++}
++
++/// The pty lives elsewhere; these are the values the embedder pushed.
++pub fn getProcessInfo(self: *Remote, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
++    return switch (info) {
++        .foreground_pid => if (self.foreground_pid == 0) null else self.foreground_pid,
++        .tty_name => if (self.tty_name_len == 0) null else self.tty_name_buf[0..self.tty_name_len :0],
++    };
++}
++
++/// See `foreground_pid`. A name longer than the buffer is dropped.
++pub fn setProcessInfo(self: *Remote, pid: u64, tty_name: []const u8) void {
++    self.foreground_pid = pid;
++    if (tty_name.len >= self.tty_name_buf.len) {
++        self.tty_name_len = 0;
++        return;
++    }
++    @memcpy(self.tty_name_buf[0..tty_name.len], tty_name);
++    self.tty_name_buf[tty_name.len] = 0;
++    self.tty_name_len = tty_name.len;
++}
++
++pub const ThreadData = struct {
++    pub fn deinit(self: *ThreadData, alloc: Allocator) void {
++        _ = self;
++        _ = alloc;
++    }
++};
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index 49bd6e0cd..2d670a9f8 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -75,7 +75,7 @@ thread_enter_state: ?*ThreadEnterState = null,
+ 
+ /// The state we need to keep around only until we enter the IO
+ /// thread. Then we can throw it all away.
+-const ThreadEnterState = struct {
++pub const ThreadEnterState = struct {
+     arena: ArenaAllocator,
+ 
+     /// Initial input to send to the subprocess after starting. This
+@@ -269,8 +269,18 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+         break :modes modes;
+     };
+ 
++    // Dealer (#109): a surface may start from a Ghostty snapshot instead of an
++    // empty terminal. It is decoded here, before the renderer and io threads
++    // exist, so nothing else can see the terminal yet. The continuation (an
++    // unfinished escape sequence at the cut) is replayed once self.* is set.
++    var restored: ?Restored = if (opts.initial_snapshot) |bytes|
++        try restoreSnapshot(alloc, bytes, opts, default_modes)
++    else
++        null;
++    errdefer if (restored) |*r| r.deinitContinuation(alloc);
++
+     // Create our terminal
+-    var term = try terminalpkg.Terminal.init(global.io(), alloc, opts: {
++    var term = if (restored) |*r| r.terminal else try terminalpkg.Terminal.init(global.io(), alloc, opts: {
+         const grid_size = opts.size.grid();
+         break :opts .{
+             .cols = grid_size.columns,
+@@ -305,9 +315,17 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+     term.width_px = term.cols * opts.size.cell.width;
+     term.height_px = term.rows * opts.size.cell.height;
+ 
++    // A snapshot's pwd wins over the backend's initial cwd (#109).
++    const restored_pwd: ?[]u8 = if (restored != null)
++        if (term.getPwd()) |pwd| try alloc.dupe(u8, pwd) else null
++    else
++        null;
++    defer if (restored_pwd) |pwd| alloc.free(pwd);
++
+     // Setup our backend.
+     var backend = opts.backend;
+     backend.initTerminal(&term);
++    if (restored_pwd) |pwd| term.setPwd(pwd) catch {};
+ 
+     // Create our stream handler. This points to memory in self so it
+     // isn't safe to use until self.* is set.
+@@ -325,6 +343,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+         .clipboard_write_limit = opts.config.clipboard_write_limit,
+         .enquiry_response = opts.config.enquiry_response,
+         .xt_checksum_report = opts.config.xt_checksum_report,
++        .remote = opts.backend == .remote,
+     };
+ 
+     const thread_enter_state = try ThreadEnterState.create(
+@@ -349,6 +368,123 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+         }),
+         .thread_enter_state = thread_enter_state,
+     };
++
++    // Replay the snapshot's continuation exactly once, now that the stream
++    // lives at its final address (#109). It ends mid-sequence, so it only
++    // moves the parser; no handler callback fires.
++    if (restored) |*r| {
++        switch (r.continuation) {
++            .ground => {},
++            .bytes => |bytes| self.terminal_stream.nextSlice(bytes),
++        }
++        r.deinitContinuation(alloc);
++        restored = null;
++
++        // A restored title counts as seen, so a later OSC 7 doesn't replace
++        // it with the pwd.
++        if (self.terminal.getTitle()) |title| {
++            if (title.len > 0) self.terminal_stream.handler.seen_title = true;
++        }
++    }
++}
++
++/// A terminal decoded from a snapshot (#109), and the unfinished VT input to
++/// replay into the surface's stream.
++const Restored = struct {
++    terminal: terminalpkg.Terminal,
++    continuation: terminalpkg.snapshot.Continuation,
++
++    fn deinitContinuation(self: *Restored, alloc: Allocator) void {
++        switch (self.continuation) {
++            .ground => {},
++            .bytes => |bytes| alloc.free(bytes),
++        }
++        self.continuation = .ground;
++    }
++};
++
++/// Decode a complete snapshot (READY and all history) and re-apply this
++/// surface's configuration over the encoder's defaults.
++fn restoreSnapshot(
++    alloc: Allocator,
++    bytes: []const u8,
++    opts: termio.Options,
++    default_modes: terminalpkg.ModePacked,
++) !Restored {
++    const snapshot = terminalpkg.snapshot;
++    var reader: std.Io.Reader = .fixed(bytes);
++    var decoder: snapshot.Decoder = .init(&reader);
++    var decoded = try decoder.ready(alloc, global.io(), .{
++        .max_continuation_bytes = 65 * 1024 * 1024,
++        .kitty_image_storage_limit = opts.config.image_storage_limit,
++        // As if the restored history had been idle here: compressed when the
++        // config compresses idle scrollback, so the decode never holds it all
++        // uncompressed.
++        .compress_history = opts.full_config.@"scrollback-compression",
++    });
++    defer decoded.deinit(alloc);
++    var term = decoded.toOwned();
++    errdefer term.deinit(alloc);
++
++    var rows: usize = 0;
++    while (try decoder.next(alloc, &term)) |progress| switch (progress) {
++        .page => |p| rows += p.rows,
++        .image => {},
++    };
++
++    // This surface's scrollback limits, not the encoder's. Applied after the
++    // history so that a smaller limit prunes the oldest rows, as live output
++    // would, instead of dropping the remaining pages.
++    term.setScrollbackMaxBytes(opts.full_config.@"scrollback-limit-bytes".optional());
++    term.setScrollbackMaxLines(opts.full_config.@"scrollback-limit-lines".optional());
++
++    // libghostty-vt keeps OSC 7 as the URL it received; the app's stream
++    // handler keeps the path. Normalize so the apprt sees a path.
++    if (term.getPwd()) |pwd| if (try pwdPath(alloc, pwd)) |path| {
++        defer alloc.free(path);
++        try term.setPwd(path);
++    };
++
++    // The encoder's defaults are not this surface's: colors, palette, default
++    // modes and cursor come from our config, as in changeConfig. Values the
++    // program set (OSC 4/10/11/12, DECSCUSR, modes) stay overridden.
++    term.colors.background.default = opts.config.background.toTerminalRGB();
++    term.colors.foreground.default = opts.config.foreground.toTerminalRGB();
++    term.colors.cursor.default = cursor: {
++        const color = opts.config.cursor_color orelse break :cursor null;
++        break :cursor color.toTerminalRGB() orelse break :cursor null;
++    };
++    term.flags.dirty.palette = true;
++    term.modes.default = default_modes;
++    term.default_xt_checksum = opts.config.xt_checksum_extension;
++    term.setDefaultCursorStyle(opts.config.cursor_style);
++    term.setDefaultCursorBlink(opts.config.cursor_blink);
++    term.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
++
++    // Keep the snapshot's grid. Surface.init and the apprt's first set_size
++    // queue resizes that the io thread coalesces, so the terminal is resized
++    // at most once, to the final size (a no-op when the daemon snapshotted
++    // at that size, which also keeps scroll regions).
++    log.debug("snapshot restored bytes={} history_rows={} grid={}x{}", .{
++        bytes.len,
++        rows,
++        term.cols,
++        term.rows,
++    });
++
++    const result: Restored = .{ .terminal = term, .continuation = decoded.continuation };
++    decoded.continuation = .ground;
++    return result;
++}
++
++/// The path of a file:// (or kitty-shell-cwd://) URL, or null to keep `pwd`.
++fn pwdPath(alloc: Allocator, pwd: []const u8) !?[]u8 {
++    const uri = std.Uri.parse(pwd) catch return null;
++    if (!std.mem.eql(u8, uri.scheme, "file") and
++        !std.mem.eql(u8, uri.scheme, "kitty-shell-cwd")) return null;
++    var arena: std.heap.ArenaAllocator = .init(alloc);
++    defer arena.deinit();
++    return try alloc.dupe(u8, try uri.path.toRawMaybeAlloc(arena.allocator()));
+ }
+ 
+ pub fn deinit(self: *Termio) void {
+@@ -378,7 +514,11 @@ pub fn threadEnter(
+     // If we have thread enter state then we're going to validate
+     // and set that all up now so that we can error before we actually
+     // start the command and pty.
+-    const inputs: ?[]const ThreadEnterState.Input = if (self.thread_enter_state) |v|
++    // Dealer (#108): a remote program is already running; never re-send it
++    // the configured `input` (or initial_input) on attach.
++    const inputs: ?[]const ThreadEnterState.Input = if (self.backend == .remote)
++        null
++    else if (self.thread_enter_state) |v|
+         try v.prepareInput()
+     else
+         null;
+diff --git a/src/termio/backend.zig b/src/termio/backend.zig
+index c29009acb..041b8cfe3 100644
+--- a/src/termio/backend.zig
++++ b/src/termio/backend.zig
+@@ -11,28 +11,33 @@ const ProcessInfo = @import("../pty.zig").ProcessInfo;
+ const WRITE_REQ_PREALLOC = std.math.pow(usize, 2, 5);
+ 
+ /// The kinds of backends.
+-pub const Kind = enum { exec };
++/// Dealer (#108): `remote` has no pty; see termio/Remote.zig.
++pub const Kind = enum { exec, remote };
+ 
+ /// Configuration for the various backend types.
+ pub const Config = union(Kind) {
+     /// Exec uses posix exec to run a command with a pty.
+     exec: termio.Exec.Config,
++    remote: termio.Remote.Config,
+ };
+ 
+ /// Backend implementations. A backend is responsible for owning the pty
+ /// behavior and providing read/write capabilities.
+ pub const Backend = union(Kind) {
+     exec: termio.Exec,
++    remote: termio.Remote,
+ 
+     pub fn deinit(self: *Backend) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(),
++            .remote => |*remote| remote.deinit(),
+         }
+     }
+ 
+     pub fn initTerminal(self: *Backend, t: *terminal.Terminal) void {
+         switch (self.*) {
+             .exec => |*exec| exec.initTerminal(t),
++            .remote => |*remote| remote.initTerminal(t),
+         }
+     }
+ 
+@@ -44,12 +49,14 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.threadEnter(alloc, io, td),
++            .remote => |*remote| try remote.threadEnter(alloc, io, td),
+         }
+     }
+ 
+     pub fn threadExit(self: *Backend, td: *termio.Termio.ThreadData) void {
+         switch (self.*) {
+             .exec => |*exec| exec.threadExit(td),
++            .remote => |*remote| remote.threadExit(td),
+         }
+     }
+ 
+@@ -60,6 +67,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.focusGained(td, focused),
++            .remote => |*remote| try remote.focusGained(td, focused),
+         }
+     }
+ 
+@@ -70,6 +78,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.resize(grid_size, screen_size),
++            .remote => |*remote| try remote.resize(grid_size, screen_size),
+         }
+     }
+ 
+@@ -82,6 +91,7 @@ pub const Backend = union(Kind) {
+     ) !void {
+         switch (self.*) {
+             .exec => |*exec| try exec.queueWrite(alloc, td, data, linefeed),
++            .remote => |*remote| try remote.queueWrite(alloc, td, data, linefeed),
+         }
+     }
+ 
+@@ -99,6 +109,7 @@ pub const Backend = union(Kind) {
+                 exit_code,
+                 runtime_ms,
+             ),
++            .remote => |*remote| try remote.childExitedAbnormally(gpa, t, exit_code, runtime_ms),
+         }
+     }
+ 
+@@ -108,6 +119,7 @@ pub const Backend = union(Kind) {
+     pub fn getProcessInfo(self: *Backend, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
+         return switch (self.*) {
+             .exec => |*exec| exec.getProcessInfo(info),
++            .remote => |*remote| remote.getProcessInfo(info),
+         };
+     }
+ };
+@@ -115,10 +127,12 @@ pub const Backend = union(Kind) {
+ /// Termio thread data. See termio.ThreadData for docs.
+ pub const ThreadData = union(Kind) {
+     exec: termio.Exec.ThreadData,
++    remote: termio.Remote.ThreadData,
+ 
+     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
+         switch (self.*) {
+             .exec => |*exec| exec.deinit(alloc),
++            .remote => |*remote| remote.deinit(alloc),
+         }
+     }
+ 
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0f1ee50f7..0370c4bf8 100644
+index 0f1ee50f7..bba9fe18d 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -379,13 +379,13 @@ pub const StreamHandler = struct {
+@@ -59,6 +59,12 @@ pub const StreamHandler = struct {
+     /// and XTCHECKSUM may change how it's calculated.
+     xt_checksum_report: bool,
+ 
++    /// Dealer (#108): the remote backend. Replies to the program's queries
++    /// are dropped here; the embedder's terminal on the program's side
++    /// answers them, in order with its output. Clipboard replies (OSC 52
++    /// reads, kitty OSC 5522) still go out: only this side has the clipboard.
++    remote: bool = false,
++
+     //---------------------------------------------------------------
+     // Internal state
+ 
+@@ -149,6 +155,42 @@ pub const StreamHandler = struct {
+     }
+ 
+     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
++        // Dealer (#108, #113): on the remote backend, replies to the program
++        // are the other side's (its terminal answers them in order with the
++        // output), so they're dropped here. Exhaustive on purpose: a new
++        // upstream tag fails to compile until it's sorted into one arm.
++        if (self.remote) switch (msg) {
++            // Writes to the program and reports about to be written: replies.
++            .write_small,
++            .write_stable,
++            .write_alloc,
++            .size_report,
++            .color_scheme_report,
++            .visibility_report,
++            .focused,
++            => return msg.deinit(),
++
++            // This side's own state, not something the program reads.
++            .start_synchronized_output,
++            .linefeed_mode,
++            .crash,
++            .change_config,
++            .inspector,
++            .resize,
++            .clear_screen,
++            .scroll_viewport,
++            .selection_scroll,
++            .jump_to_prompt,
++            .kitty_clipboard_grant_read,
++            .kitty_clipboard_grant_write,
++            => {},
++        };
++        self.alwaysMessageWriter(msg);
++    }
++
++    /// messageWriter, also for the remote backend: kitty clipboard replies and
++    /// tmux control-mode commands are this side's, not query replies.
++    inline fn alwaysMessageWriter(self: *StreamHandler, msg: termio.Message) void {
+         self.termio_mailbox.send(msg, self.renderer_state.mutex);
+         self.termio_messaged = true;
+     }
+@@ -379,13 +421,13 @@ pub const StreamHandler = struct {
              .apc_put => self.apc.feed(self.alloc, value),
              .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
              .kitty_clipboard => try self.kittyClipboard(value),
@@ -166,7 +1432,16 @@ index 0f1ee50f7..0370c4bf8 100644
              => {},
          }
      }
-@@ -931,6 +931,8 @@ pub const StreamHandler = struct {
+@@ -472,7 +514,7 @@ pub const StreamHandler = struct {
+                         .command => |command| {
+                             assert(command.len > 0);
+                             assert(command[command.len - 1] == '\n');
+-                            self.messageWriter(try termio.Message.writeReq(
++                            self.alwaysMessageWriter(try termio.Message.writeReq(
+                                 self.alloc,
+                                 command,
+                             ));
+@@ -931,6 +973,8 @@ pub const StreamHandler = struct {
          self: *StreamHandler,
      ) !void {
          self.terminal.fullReset();
@@ -175,7 +1450,25 @@ index 0f1ee50f7..0370c4bf8 100644
          try self.setMouseShape(.text);
  
          // Full reset clears Kitty clipboard session grants.
-@@ -1943,6 +1945,21 @@ pub const StreamHandler = struct {
+@@ -1457,7 +1501,7 @@ pub const StreamHandler = struct {
+             .id = id,
+             .terminator = terminator,
+         }).encode(&stream.writer);
+-        self.messageWriter(.{ .write_alloc = .{
++        self.alwaysMessageWriter(.{ .write_alloc = .{
+             .alloc = self.alloc,
+             .data = try stream.toOwnedSlice(),
+         } });
+@@ -1847,7 +1891,7 @@ pub const StreamHandler = struct {
+             .csi_16_t => self.messageWriter(.{ .size_report = .csi_16_t }),
+             .csi_18_t => self.messageWriter(.{ .size_report = .csi_18_t }),
+             .csi_19_t => self.messageWriter(.{ .size_report = .csi_19_t }),
+-            .csi_21_t => self.surfaceMessageWriter(.{ .report_title = .csi_21_t }),
++            .csi_21_t => if (!self.remote) self.surfaceMessageWriter(.{ .report_title = .csi_21_t }),
+         }
+     }
+ 
+@@ -1943,6 +1987,21 @@ pub const StreamHandler = struct {
          // the read() syscall.
      }
  

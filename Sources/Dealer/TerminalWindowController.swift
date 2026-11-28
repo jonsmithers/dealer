@@ -220,8 +220,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Pane lifecycle
 
-    func makePane(workingDirectory: String?, command: String? = nil, input: String? = nil) -> Pane {
-        let pane = Pane(workingDirectory: workingDirectory, command: command, input: input)
+    func makePane(workingDirectory: String?, command: String? = nil, input: String? = nil,
+                  remote: RemoteSurfaceIO? = nil) -> Pane {
+        let pane = Pane(workingDirectory: workingDirectory, command: command, input: input, remote: remote)
         pane.surface.onTitle = { [weak self, weak pane] title in
             guard let self, let pane else { return }
             let claude = Pane.claudeWorkingPrefixes.contains { title.hasPrefix($0) }

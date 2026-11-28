@@ -23,6 +23,8 @@ let args = CommandLine.arguments.dropFirst()
 switch args.first {
 case nil, "version":
     print("libghostty-vt \(vtBuildInfo(GHOSTTY_BUILD_INFO_VERSION_STRING))")
+case "encode-snapshot":  // test helper (#113), EncodeSnapshot.swift
+    exit(encodeSnapshotCommand(Array(args.dropFirst())))
 default:
     FileHandle.standardError.write(Data("usage: dealer-daemon [version]\n".utf8))
     exit(2)

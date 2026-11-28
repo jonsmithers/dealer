@@ -117,6 +117,29 @@
     `Contents/Resources/terminfo/78/xterm-ghostty`, which finds the bundle's copy on its own and
     nothing for `.build/debug/Dealer`. TERMINFO is always `<resources dir>/../terminfo`.
 
+## Remote surfaces (`RemoteSurfaceIO.swift`, `LaunchPlan.swift`, #113)
+
+- A `SurfaceView` made with `remote:` runs libghostty's remote backend (runtime patch `dealer.2`):
+  no pty, the program lives in dealer-daemon. `RemoteSurfaceIO` is the only seam; #115 wires it to
+  the daemon client. Its rules, from #108:
+  - `write_cb`/`resize_cb` run on the termio thread and **never block**: `RemoteSurfaceIO`
+    buffers them and calls `onWrite`/`onResize` on its own serial `outbound` queue, in order.
+  - `ghostty_surface_io_feed` **never runs on main** (it can wait for main to drain libghostty's
+    app mailbox): `feed` runs it on the serial `inbound` queue. `exited` goes through `inbound`
+    too, so it lands after earlier output.
+  - **`detach()` before `ghostty_surface_free`** (SurfaceView does it in `deinit`/`freeSurface`).
+  - Process info is pushed (`setProcessInfo`, applied on main), so `ghostty_surface_foreground_pid`
+    / `tty_name` and their ~15 callers work unchanged. Don't add per-pane "is it remote" branches
+    there.
+  - No command, env, cwd or `initial_input` on a remote surface (the daemon types the plan's input
+    once); `waitAfterCommand` comes from the plan. The exit message is the daemon's to draw.
+- `LaunchPlan.make`/`forPane` build the plan through `SurfaceView.withConfig`, the same config
+  builder as a surface, so they can't drift apart. **The plan's `env` holds the user's secrets:**
+  never log, print or persist it (its `description` shows only a count). Tests compare names, and
+  values only of Ghostty's and Dealer's own variables, never printed.
+- `dealer-daemon encode-snapshot --cols C --rows R` (VT on stdin, GHOSTSNP out) exists for the
+  self-test: the app can't link libghostty-vt.
+
 ## Tabs in the titlebar (`TitlebarTabs.swift`, #16)
 
 - `placeTabStrips(frames)` runs in `layoutWindow` before the decks lay out, every pass. It
