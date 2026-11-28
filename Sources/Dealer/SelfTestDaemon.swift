@@ -415,6 +415,49 @@ extension TerminalWindowController {
             } catch { return "\(error)" }
         }) {}
 
+        t.step("daemon: a HELLO with another protocol version (or no magic) is refused", nil, {
+            guard let h else { return "no daemon" }
+            func hello(_ body: String) -> DaemonReject? {
+                guard let fd = try? DaemonSocket.connect(path: h.paths.socket) else { return nil }
+                defer { Darwin.close(fd) }
+                DaemonSocket.setTimeouts(fd, 5)
+                try? DaemonSocket.writeAll(fd, DaemonFrame(.hello, Data(body.utf8)).encoded())
+                var d = DaemonFrameDecoder()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    if let f = try? d.next() { return f.kind == .reject ? try? f.decode(DaemonReject.self) : nil }
+                    let n = read(fd, &buf, buf.count)
+                    guard n > 0 else { return nil }
+                    d.append(Data(buf[0..<n]))
+                }
+            }
+            let v = hello(#"{"magic":"dealer-daemon","protocolVersion":99,"client":"selftest"}"#)
+            let m = hello(#"{"magic":"something-else","protocolVersion":1,"client":"selftest"}"#)
+            return [v?.reason == "protocol" && v?.supportedVersions == [DaemonWire.protocolVersion] ? nil : "version 99: \(String(describing: v))",
+                    m?.reason == "magic" ? nil : "wrong magic: \(String(describing: m))"].compactMap { $0 }.first
+        }) {}
+
+        t.step("daemon: one daemon per directory (a second exits at once); without --exit-with-client an idle one exits by itself", nil, {
+            guard let exe = DaemonHarness.executable else { return "no daemon binary" }
+            let paths = DaemonPaths.temporary(tag: "idle")
+            defer { try? FileManager.default.removeItem(atPath: paths.directory) }
+            var first: pid_t = 0, st: Int32 = 0
+            func reaped(_ pid: pid_t, _ timeout: TimeInterval) -> Bool {
+                SelfTest.waitUntil(timeout: timeout) { waitpid(pid, &st, WNOHANG) == pid }
+            }
+            func cleanup(_ pids: [pid_t]) { for p in pids where p > 0 && waitpid(p, &st, WNOHANG) == 0 { kill(p, SIGKILL); waitpid(p, &st, 0) } }
+            do {
+                let c = try DaemonLauncher.connectOrSpawn(executable: exe, paths: paths, client: "selftest",
+                                                          extraArguments: ["--idle-exit", "1"], spawned: &first)
+                let second = try DaemonLauncher.spawn(executable: exe, paths: paths, extraArguments: ["--idle-exit", "1"])
+                guard reaped(second, 5) else { cleanup([first, second]); return "a second daemon on the same directory kept running" }
+                guard (st >> 8) & 0xff == 0, (try? c.status())?.daemonPID == first else { cleanup([first]); return "the first daemon should still answer" }
+                c.close()
+                guard reaped(first, 8) else { cleanup([first]); return "an idle daemon with no panes and no clients didn't exit" }
+                return FileManager.default.fileExists(atPath: paths.socket) ? nil : "the socket should stay for a stale-socket cleanup on the next start"
+            } catch { cleanup([first]); return "\(error)" }
+        }) {}
+
         t.step("daemon: it exits with its last client and takes its shells along", nil, {
             guard let h else { return "no daemon" }
             let shells = ((try? h.control.list()) ?? []).map(\.pid).filter { $0 > 0 }
