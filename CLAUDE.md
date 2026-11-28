@@ -207,6 +207,15 @@ The GitHub repo is `jonsmithers/dealer`.
   Nor can activation: a self-test run counts as away (app not active, no key window) unless a step
   sets `Presence.override` (#100); a run that happened to be active skipped marks on its focused
   pane.
+- **Titlebar clicks on macOS 27 (#120).** A titled window's frame view has a single-click recognizer
+  (`_handleTitledFrameSingleClickGesture:`) that, while the window isn't key, eats every click in the
+  titlebar band to make the window key. Self-test windows are never key, so `TitlebarFocusClick`
+  (one switch, self-test and demo mode) turns it off, as a key window would; the `titlebar tabs:`
+  section fails by name if AppKit renames it. The switch applies to self-test windows only; real
+  windows are #121. Mouse tracking loops in an unattended run give up after
+  `SelfTest.trackingTimeout` (10 s) without a release and fail the step, rather than hang the run.
+  A click helper that queues the release before sending the press must still *create* the press
+  first: AppKit replays delayed events in timestamp order.
 - **The self-test never shows modals (#38).** Close and quit confirmations go through
   `Confirmation.skip` (one switch, on in self-test and demo mode), which accepts and logs
   `(auto-accepted confirmation: …)`. After every step the runner fails the step that left a sheet or

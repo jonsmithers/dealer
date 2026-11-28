@@ -172,8 +172,10 @@ extension TabButton {
     /// Waits for the press to become a drag (then moves the window) or a release (a plain click).
     func dragWindowIfDragged(_ event: NSEvent) {
         guard let window else { return }
-        let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+        let giveUp = SelfTest.trackingDeadline()
+        let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: giveUp ?? .distantFuture,
                                     inMode: .eventTracking, dequeue: true)
+        if next == nil, giveUp != nil { SelfTest.noteStuckTracking("a titlebar tab's press (window-drag zone) got no mouse-up") }
         if next?.type == .leftMouseDragged { window.performDrag(with: event) }
     }
 }

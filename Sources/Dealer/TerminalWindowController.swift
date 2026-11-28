@@ -854,6 +854,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // their strips would read freed decks later (#69 hit this).
         guard !isClosed else { return }
         defer { confirmPopover?.cancelIfAnchorGone() }
+        TitlebarFocusClick.apply(to: window)  // self-test only (#120)
         let pass = animatesNextLayout ? LayoutAnimation.Pass(snapshot: .init(contentView)) : nil
         if let pass, let zoomRaised {
             pass.raised = zoomRaised

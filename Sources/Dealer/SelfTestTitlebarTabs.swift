@@ -164,10 +164,27 @@ extension TerminalWindowController {
                                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
             }
             // Queue the release first: whatever tracking loop the press starts (tab drag or window
-            // drag) dequeues it, so neither can wait forever.
-            if let up = ev(.leftMouseUp) { window.postEvent(up, atStart: false) }
-            if let down = ev(.leftMouseDown) { window.sendEvent(down) }
+            // drag) dequeues it, so neither can wait forever. Create the press first, though: AppKit
+            // replays events a gesture recognizer delayed in timestamp order, and a release stamped
+            // before its press came out first, leaving the drag loop waiting (#120).
+            guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return }
+            window.postEvent(up, atStart: false)
+            window.sendEvent(down)
         }
+        // #120: every titlebar click step relies on TitlebarFocusClick. If AppKit renames or drops
+        // the recognizer, this fails by name instead of the click steps failing mysteriously.
+        t.step("titlebar tabs: AppKit's titlebar focus click (macOS 27) is found and off in this never-key self-test window (#120)", nil, {
+            guard let window = self.window else { return "no window" }
+            let found = TitlebarFocusClick.recognizers(in: window)
+            guard #available(macOS 27, *) else {
+                print("      (titlebar focus click: not present before macOS 27, \(found.count) found)")
+                return found.contains { $0.isEnabled } ? "a titlebar focus click recognizer is enabled" : nil
+            }
+            if found.isEmpty {
+                return "no recognizer with action \(TitlebarFocusClick.action) on the frame view: AppKit renamed it? Titlebar click steps will fail"
+            }
+            return found.contains { $0.isEnabled } ? "the titlebar focus click recognizer is still enabled" : nil
+        }) {}
         t.step("titlebar tabs: a real click (window.sendEvent) on a titlebar tab selects it (#27)", nil, {
             let d = deck("srv")
             return all(d.view.stripInTitlebar ? nil : "srv's strip should be in the titlebar",

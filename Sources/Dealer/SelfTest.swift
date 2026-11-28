@@ -32,6 +32,21 @@ enum SelfTest {
         return true
     }
 
+    /// How long an unattended run's mouse tracking loop (a drag, a titlebar tab's press) waits for its
+    /// release before giving up (#120). A step that sends a press must queue the release itself; one
+    /// that didn't used to hang the whole run. Generous: no step holds a press this long.
+    static let trackingTimeout: TimeInterval = 10
+    /// When a tracking loop starting now gives up: only in unattended runs (`DEALER_SELFTEST=quit`),
+    /// never with a person (or a demo) at the mouse.
+    static func trackingDeadline() -> Date? {
+        quitWhenDone ? Date(timeIntervalSinceNow: trackingTimeout) : nil
+    }
+    /// Problems from tracking loops that gave up, reported (and cleared) with the running step.
+    static var stuckTracking: [String] = []
+    static func noteStuckTracking(_ what: String) {
+        stuckTracking.append("\(what) within \(Int(trackingTimeout)) s and gave up (a press without a queued release?)")
+    }
+
     /// `waitUntil` as a check result: nil when `cond` held, else a failure naming `what`.
     static func waitUntil(_ what: String, timeout: TimeInterval = 5, _ cond: () -> Bool) -> String? {
         waitUntil(timeout: timeout, cond) ? nil : "timed out after \(timeout) s waiting for \(what)"
@@ -135,8 +150,23 @@ extension TerminalWindowController {
             names[ObjectIdentifier(p)] = n
             byName[n] = p
         }
-        func p(_ n: String) -> Pane { byName[n]! }
-        func node(_ n: String) -> Node<Pane> { locate(p(n))!.node }
+        var running = "(before the first step)"
+        /// A lookup no step can recover from ends the run as a failure, naming the step, instead of
+        /// trapping (#120). It happens when `DEALER_SELFTEST_ONLY` filtered out the step that sets it up.
+        func abort(_ why: String) -> Never {
+            print("[FAIL] \(running)\n      !! \(why)\n      !! the run can't go on; with DEALER_SELFTEST_ONLY, pick a prefix that covers this section's setup")
+            print("SELFTEST FAIL (aborted)")
+            fflush(stdout)
+            exit(1)
+        }
+        func p(_ n: String) -> Pane {
+            guard let pane = byName[n] else { abort("no pane named \"\(n)\": the step that names it didn't run") }
+            return pane
+        }
+        func node(_ n: String) -> Node<Pane> {
+            guard let node = locate(p(n))?.node else { abort("pane \"\(n)\" is in no window") }
+            return node
+        }
         func tab(named n: String) -> Tab { decks.flatMap(\.tabs).first { $0.root.leaf === byName[n] }! }
         func visible(_ n: String) -> Bool { p(n).view.window != nil && !p(n).view.isHiddenOrHasHiddenAncestor }
 
@@ -413,12 +443,16 @@ extension TerminalWindowController {
                 return
             }
             let s = steps[i]
+            running = "\(i + 1). \(s.title)"
             s.run()
             layoutNow()
             let tree = describeTree(names: names)
             var problems: [String] = []
             if let e = s.expect, e != tree { problems.append("expected \(e)") }
             if let c = s.check?() { problems.append(c) }
+            // #120: a tracking loop that gave up waiting for a release fails the step that started it.
+            problems += SelfTest.stuckTracking
+            SelfTest.stuckTracking = []
             // #38: a step must not leave a modal behind; name it here, then clear it.
             if let modal = SelfTest.openModal() {
                 problems.append("this step left a modal open: \(modal)")

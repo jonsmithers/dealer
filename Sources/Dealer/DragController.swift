@@ -47,11 +47,19 @@ final class DragController {
         var target: Target?
         var hover: (tab: Tab, since: Date)?
         var last = start
+        let giveUp = SelfTest.trackingDeadline()
 
         while true {
             guard let ev = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp],
                                             until: Date(timeIntervalSinceNow: 0.05),
                                             inMode: .eventTracking, dequeue: true) else {
+                // An unattended self-test step that never queued the release (#120): cancel the drag
+                // and fail that step, rather than hang the run.
+                if let giveUp, Date() >= giveUp {
+                    SelfTest.noteStuckTracking("a drag loop (DragController) got no mouse-up")
+                    target = nil
+                    break
+                }
                 // Timed out with the mouse still: check for hover-to-switch.
                 if dragging, let h = hover, Date().timeIntervalSince(h.since) >= Self.hoverDelay,
                    let deck = controller.deck(of: h.tab), deck.activeTab !== h.tab {

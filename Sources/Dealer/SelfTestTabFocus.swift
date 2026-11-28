@@ -48,8 +48,10 @@ extension TerminalWindowController {
         func click(_ view: NSView?) {
             guard let view, let window, !view.isHiddenOrHasHiddenAncestor else { problem = problem ?? "nothing to click"; return }
             let at = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.height * 0.75), to: nil)
-            if let up = mouseEventForTest(.leftMouseUp, at: at) { window.postEvent(up, atStart: false) }
-            if let down = mouseEventForTest(.leftMouseDown, at: at) { window.sendEvent(down) }
+            // The press is created first, so its timestamp precedes the release's (#120).
+            guard let down = mouseEventForTest(.leftMouseDown, at: at), let up = mouseEventForTest(.leftMouseUp, at: at) else { return }
+            window.postEvent(up, atStart: false)
+            window.sendEvent(down)
         }
         func button(_ n: String) -> TabButton? {
             guard let tab = tab(n), let d = deck(of: tab), let i = d.index(of: tab) else { return nil }
