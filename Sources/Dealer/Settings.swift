@@ -82,6 +82,7 @@ enum Settings {
         "jobs.linger": .seconds,
         "notifications.log": .bool,
         "power.caffeinate": .bool,
+        "sessions.keep_panes_running": .bool,
     ]
 
     /// Pre-#10 UserDefaults keys, read only when the file doesn't set the setting.
@@ -357,6 +358,11 @@ enum Settings {
     /// `[power] caffeinate` (#69, Caffeinate.swift): keep the display awake while any agent is
     /// working (the spinner's condition), plus ~30 s. Default false. Read live.
     static var caffeinate: Bool { bool("power.caffeinate") ?? false }
+
+    /// `[sessions] keep_panes_running` (#115, PersistentPanes.swift): new panes run in dealer-daemon,
+    /// so their programs survive quitting Dealer (⌘Q detaches; closing a pane kills it). Default
+    /// false. Read live, at each pane's creation: turning it on or off never converts open panes.
+    static var keepPanesRunning: Bool { bool("sessions.keep_panes_running") ?? false }
 
     static func isSizeSpec(_ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespaces)

@@ -11,8 +11,12 @@ public struct DaemonPaths: Sendable, Equatable {
     public init(directory: String) { self.directory = directory }
 
     /// `~/Library/Application Support/Dealer/daemon`, the user's real daemon. Self-test and demo
-    /// runs must use `temporary()` instead.
+    /// runs must use `temporary()` instead. `DEALER_DAEMON_DIR` replaces it (#115): a test hook for
+    /// a normal launch, like `DEALER_SESSION_FILE`, not a user setting; read here only.
     public static func standard() -> DaemonPaths {
+        if let d = ProcessInfo.processInfo.environment["DEALER_DAEMON_DIR"], !d.isEmpty {
+            return DaemonPaths(directory: ((d as NSString).expandingTildeInPath as NSString).standardizingPath)
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.path
         return DaemonPaths(directory: base + "/Dealer/daemon")
     }

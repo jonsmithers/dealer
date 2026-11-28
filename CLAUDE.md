@@ -155,6 +155,11 @@ The GitHub repo is `jonsmithers/dealer`.
   terminal contents or a launch plan's environment (the user's secrets), and never write either to
   disk. `DEALER_SELFTEST_ONLY=daemon:` runs the section (~2 s, self-contained);
   `DEALER_SELFTEST_DAEMON_DEBUG=1` keeps the daemons' logs in `$TMPDIR` and prints the query replies.
+- **Persistent panes (#115, `[sessions] keep_panes_running`):** a normal launch with the setting on
+  starts or joins the user's real daemon, so test normal launches only with a temp
+  `DEALER_DAEMON_DIR` (plus temp `DEALER_SESSION_FILE` and `XDG_CONFIG_HOME`), and kill the daemon
+  you started by pid (it outlives the app by design). `scripts/test-persist-relaunch.sh` does all
+  that. Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes".
 - **Real Claude Code runs:** never against the user's `~/.claude`. Set `CLAUDE_CONFIG_DIR` to a
   scratch directory; auth still works, and transcripts land there instead of
   `~/.claude/projects`. Pre-set `hasCompletedOnboarding` and the project's

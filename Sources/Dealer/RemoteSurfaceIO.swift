@@ -33,6 +33,10 @@ final class RemoteSurfaceIO {
     /// A pty resize (TIOCSWINSZ's values). Called on `outbound`, in order with `onWrite`.
     var onResize: ((Size) -> Void)?
 
+    /// The surface's focus and visibility changed (focused, visible), as libghostty was told. Main
+    /// thread. The daemon answers DSR ?998 and the 1004/2033 enables from them (#114).
+    var onViewState: ((Bool, Bool) -> Void)?
+
     /// The plan's `waitAfterCommand`: whether the pane stays after `exited` (an abnormally short
     /// run always stays). Read when the surface is created.
     var waitAfterCommand = false

@@ -40,16 +40,8 @@ final class SurfaceView: NSView, NSTextInputClient {
         registerForDraggedTypes(Array(Self.dropTypes))  // #51, SurfaceView+Drop.swift
         pwd = workingDirectory
 
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        surface = Self.withConfig(workingDirectory: workingDirectory, env: env, command: command,
-                                  input: remote == nil ? input : nil) { cfg in
-            cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
-            cfg.platform = ghostty_platform_u(macos: ghostty_platform_macos_s(nsview: me))
-            cfg.userdata = me
-            guard let remote else { return ghostty_surface_new(GhosttyRuntime.shared.app, &cfg) }
-            return remote.withConfig(&cfg) { ghostty_surface_new(GhosttyRuntime.shared.app, &$0) }
-        }
-        remote?.attach(surface)
+        surface = makeSurface(workingDirectory: workingDirectory, env: env, command: command,
+                              input: remote == nil ? input : nil)
         // A conditional `theme = light:…,dark:…` follows the macOS appearance (#33).
         if let surface { ghostty_surface_set_color_scheme(surface, GhosttyRuntime.shared.colorScheme) }
         // Start occluded (#53): the layout unoccludes the panes it shows. A pane created out of
@@ -58,6 +50,51 @@ final class SurfaceView: NSView, NSTextInputClient {
         LiveObjects.add(.surfaceView)
         if surface != nil { LiveObjects.add(.ghosttySurface) }
         updateTrackingAreas()
+    }
+
+    private func makeSurface(workingDirectory: String?, env: [String: String], command: String?, input: String?) -> ghostty_surface_t? {
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        let s = Self.withConfig(workingDirectory: workingDirectory, env: env, command: command, input: input) { cfg in
+            cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
+            cfg.platform = ghostty_platform_u(macos: ghostty_platform_macos_s(nsview: me))
+            cfg.userdata = me
+            guard let remote else { return ghostty_surface_new(GhosttyRuntime.shared.app, &cfg) }
+            return remote.withConfig(&cfg) { ghostty_surface_new(GhosttyRuntime.shared.app, &$0) }
+        }
+        remote?.attach(s)
+        return s
+    }
+
+    /// A remote pane's resync (#115, decided in #109): frees the terminal and creates a new one from
+    /// `io`'s snapshot, in this same view, so the pane, its views and everything holding them stay.
+    /// Never a hot-swap into the old terminal. The new surface gets this view's size, scale,
+    /// focus, visibility and color scheme. False (and nothing changes) for a local pane.
+    /// How many times `replaceRemote` made a new terminal (self-test witness: a freed surface's
+    /// address can come back for the next one).
+    private(set) var surfaceGeneration = 0
+
+    @discardableResult
+    func replaceRemote(with io: RemoteSurfaceIO) -> Bool {
+        guard remote != nil else { return false }
+        if let old = surface {
+            surface = nil
+            remote?.detach()
+            ghostty_surface_free(old)
+            LiveObjects.remove(.ghosttySurface)
+        }
+        remote = io
+        surfaceGeneration += 1
+        surface = makeSurface(workingDirectory: pwd, env: [:], command: nil, input: nil)
+        guard let surface else { return true }
+        LiveObjects.add(.ghosttySurface)
+        ghostty_surface_set_color_scheme(surface, GhosttyRuntime.shared.colorScheme)
+        sentOcclusion = nil
+        lastPushed = nil
+        syncOcclusion()
+        updateScale()
+        pushSize()
+        if hasFocus { ghostty_surface_set_focus(surface, true) }
+        return true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -150,6 +187,7 @@ final class SurfaceView: NSView, NSTextInputClient {
         guard let surface, sentOcclusion != visible else { return }
         sentOcclusion = visible
         ghostty_surface_set_occlusion(surface, visible)
+        pushViewState()
         // ghostty's layer also draws synchronously from Core Animation's display callback when its
         // bounds change, and that path ignores occlusion: a hidden pane being sized (#45) would
         // rebuild its swap chain and keep the frame as layer contents (#53). So it's off while
@@ -242,10 +280,15 @@ final class SurfaceView: NSView, NSTextInputClient {
 
     // MARK: Focus
 
+    /// What libghostty was last told about focus (`ghostty_surface_set_focus`).
+    private(set) var hasFocus = false
+
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok, let surface {
             ghostty_surface_set_focus(surface, true)
+            hasFocus = true
+            pushViewState()
             onFocus?()
         }
         return ok
@@ -253,8 +296,19 @@ final class SurfaceView: NSView, NSTextInputClient {
 
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
-        if ok, let surface { ghostty_surface_set_focus(surface, false) }
+        if ok, let surface {
+            ghostty_surface_set_focus(surface, false)
+            hasFocus = false
+            pushViewState()
+        }
         return ok
+    }
+
+    /// A remote pane's daemon answers focus and visibility queries itself (#108, #114), so it's
+    /// told whenever what libghostty was told changes. The reports themselves still come from this
+    /// surface, as input.
+    private func pushViewState() {
+        remote?.onViewState?(hasFocus, sentOcclusion ?? false)
     }
 
     // MARK: Mouse

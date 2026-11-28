@@ -120,6 +120,14 @@ enum SettingsFile {
     # in the titlebar shows while it's on. It doesn't stop a manual lock or closing the lid.
     # caffeinate = false
 
+    [sessions]
+    # Keep panes' programs running when Dealer quits: new panes run in a helper process
+    # (dealer-daemon), and the next launch reattaches them with their screen and scrollback.
+    # Quitting (⌘Q) leaves them running; closing a pane, tab, workspace or window ends them, as
+    # always. Applies to panes opened after the change; open panes stay as they are. A restart of
+    # the Mac still ends them (they come back as fresh shells in their directories).
+    # keep_panes_running = false
+
     """
 
     /// Returns `text` with `key` (dotted, e.g. "workspaces.switcher") set to `literal`.

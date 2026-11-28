@@ -140,6 +140,39 @@
 - `dealer-daemon encode-snapshot --cols C --rows R` (VT on stdin, GHOSTSNP out) exists for the
   self-test: the app can't link libghostty-vt.
 
+## Persistent panes (`PersistentPanes.swift`, #115)
+
+- Behind `[sessions] keep_panes_running` (`Settings.keepPanesRunning`, read at each pane's
+  creation; off = unchanged). `makePane` asks `PersistentPanes.newPane` for every new pane without
+  `remote:`; nil means a local pane. A daemon pane stays one until closed, whatever the setting.
+- **Ids:** a daemon pane's `Pane.id` is the daemon's (`allocate_ids`), so `DEALER_PANE_ID` survives
+  relaunches. `Pane.nextID` stays above every daemon id seen (`Pane.reserveIDs`, also from
+  `prepareRestore` via `status().lastPaneID`), and `allocateID` advances the daemon's counter past
+  `Pane.nextID`, so local and daemon ids never collide.
+- **One connection per pane** (`DaemonPaneSession`, held by `Pane.daemon` and the registry), plus
+  one control connection on main. The stream starts only after the surface exists (`bind`); writes
+  before that wait in `DaemonStreamSlot`. Title, pwd, 9;4 and 7501 come from the surface parsing the
+  same bytes: the daemon's metadata events are ignored except `process` (→ `setProcessInfo`),
+  `exited`, `overflow` (→ `resync`: a new ghostty surface in the same `SurfaceView` from a fresh
+  attach, `replaceRemote`) and `replaced` (shown as elsewhere, not killed on close).
+- **A stream told to kill or detach must outlive its flush** (`PersistentPanes.retire`): freed
+  with the request queued, it closed its socket unsent and the daemon took the close for a detach.
+- **Closing kills, quitting detaches.** The close paths (`remove(_:)`, `remove(tab:)`,
+  `remove(workspace:)`, `windowShouldClose`, `windowWillClose`) call `PersistentPanes.closing`;
+  `sweepSoon` (after `finishChange`) catches any other path. `applicationShouldTerminate` sets
+  `quitting` once ⌘Q is decided, so nothing kills after it; daemon panes don't count for ⌘Q's question.
+- **Restore:** `prepareRestore` (connects; spawns only with the setting on), then
+  `PaneSnapshot.daemonPane` → `restore` (attach at the daemon's size), else a fresh shell with the
+  #93 resume; `orphans()` → `adoptRecovered` ("Recovered" workspace). An attached-elsewhere pane is
+  never taken. `SessionAutosave` saves session.json 2 s after structural changes while daemon panes
+  exist or the setting is on (never in self-test mode).
+- **Fallback:** a daemon that can't be started or reached sets `problem` for the launch: local
+  panes, and `PersistentPanesBannerView` (dismissible) under the Ghostty banner.
+- Self-test and demo mode use `DaemonPaths.temporary()` and `--exit-with-client`; a normal launch
+  `DaemonPaths.standard()`, which honors `DEALER_DAEMON_DIR` (a test hook). Tests:
+  `SelfTestPersist.swift` (`DEALER_SELFTEST_ONLY=persist:`, self-contained, ~15 s; `stopForTest`
+  reaps the daemon), and `scripts/test-persist-relaunch.sh` for a real two-launch check.
+
 ## Tabs in the titlebar (`TitlebarTabs.swift`, #16)
 
 - `placeTabStrips(frames)` runs in `layoutWindow` before the decks lay out, every pass. It

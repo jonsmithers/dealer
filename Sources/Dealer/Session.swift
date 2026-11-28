@@ -13,6 +13,9 @@ struct PaneSnapshot: Codable {
     /// The Claude Code session the pane was running (#93); absent in older files and for plain
     /// shells. Restore resumes it (`AgentSession.resumeLine`).
     var agentSession: AgentSession? = nil
+    /// The pane's program runs in dealer-daemon (#115): restore reattaches it when it's still
+    /// there, else starts a fresh shell as for any pane. Absent for local panes and in older files.
+    var daemonPane: DaemonPaneSnapshot? = nil
 }
 
 struct TabSnapshot: Codable {
@@ -109,7 +112,8 @@ extension TerminalWindowController {
         var focusedPane: Pane?
         func paneTree(_ n: Node<Pane>) -> TreeSnapshot<PaneSnapshot> {
             if let p = n.leaf {
-                return .leaf(PaneSnapshot(pwd: p.pwd, title: p.shellTitle, focused: p === focusedPane, agentSession: p.agentSession))
+                return .leaf(PaneSnapshot(pwd: p.pwd, title: p.shellTitle, focused: p === focusedPane, agentSession: p.agentSession,
+                                          daemonPane: p.daemon?.snapshot))
             }
             return .split(axis: n.axis, ratio: n.ratio, a: paneTree(n.a!), b: paneTree(n.b!))
         }
@@ -166,6 +170,15 @@ extension TerminalWindowController {
         func paneTree(_ s: TreeSnapshot<PaneSnapshot>) -> Node<Pane> {
             switch s {
             case let .leaf(ps):
+                // #115: a daemon pane that's still running is reattached, program, screen and all;
+                // its agent session goes on, so it's carried over.
+                if let record = ps.daemonPane, let session = PersistentPanes.shared.restore(record) {
+                    let p = makePane(workingDirectory: ps.pwd, daemon: session)
+                    p.shellTitle = ps.title
+                    p.agentSession = ps.agentSession
+                    if ps.focused { focus = p }
+                    return Node(p)
+                }
                 // #93: the agent session comes back by being resumed; its SessionStart hook then
                 // reports it again. Not carried over: a resume that fails would retry every launch.
                 let p = makePane(workingDirectory: ps.pwd, input: AgentSession.resumeLine(for: ps.agentSession).map { $0 + "\r" })

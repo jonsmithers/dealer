@@ -87,6 +87,7 @@ extension TerminalWindowController {
     /// Called from `layoutWorkspaceSidebar` (every layout pass).
     func layoutSettingsBanner() {
         layoutGhosttyBanner()  // GhosttyVersion.swift (#35)
+        layoutPersistBanner()  // PersistentPanes.swift (#115)
         let banner = settingsBanner
         banner.update()
         guard !banner.isHidden else { return }

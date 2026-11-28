@@ -162,9 +162,15 @@ final class Node<Leaf: AnyObject> {
 // MARK: - Panes, tabs, decks
 
 final class Pane {
-    /// Process-unique, exported to the shell as DEALER_PANE_ID for the control socket.
+    /// Process-unique, exported to the shell as DEALER_PANE_ID for the control socket. A daemon
+    /// pane's (#115) is the daemon's durable id, so it stays the same across relaunches.
     let id: Int
-    private static var nextID = 1
+    /// The next locally numbered pane's id. Always above every daemon pane id this process has
+    /// seen (`reserveIDs`), and the daemon's ids are drawn above it (`PersistentPanes.allocateID`),
+    /// so the two never collide.
+    private(set) static var nextID = 1
+    /// Local ids start above `id` from now on.
+    static func reserveIDs(through id: Int) { nextID = max(nextID, id + 1) }
     /// Environment added to each pane's shell. The control socket (#5) adds DEALER_SOCKET here.
     static func childEnvironment(_ id: Int) -> [String: String] {
         var env = ["DEALER_PANE_ID": String(id)]
@@ -236,11 +242,18 @@ final class Pane {
         return "shell"
     }
 
-    /// `remote` (#113): the pane's program runs elsewhere (see `RemoteSurfaceIO`).
-    init(workingDirectory: String?, command: String? = nil, input: String? = nil, remote: RemoteSurfaceIO? = nil) {
-        id = Pane.nextID
-        Pane.nextID += 1
-        surface = SurfaceView(workingDirectory: workingDirectory ?? Demo.workingDirectory, env: Pane.childEnvironment(id),
+    /// `remote` (#113): the pane's program runs elsewhere (see `RemoteSurfaceIO`). `id`: a daemon
+    /// pane's id (#115); nil numbers the pane locally.
+    init(workingDirectory: String?, command: String? = nil, input: String? = nil, remote: RemoteSurfaceIO? = nil,
+         id: Int? = nil) {
+        if let id {
+            self.id = id
+            Pane.reserveIDs(through: id)
+        } else {
+            self.id = Pane.nextID
+            Pane.nextID += 1
+        }
+        surface = SurfaceView(workingDirectory: workingDirectory ?? Demo.workingDirectory, env: Pane.childEnvironment(self.id),
                               command: command, input: input, remote: remote)
         view = PaneView()
         surface.pane = self
@@ -259,6 +272,10 @@ final class Pane {
 
     /// Set by `dealer rename`; wins over the title the shell sets.
     var customTitle: String?
+
+    /// The pane's program runs in dealer-daemon (#115, PersistentPanes.swift): its session, which
+    /// holds the stream. Nil for a local pane. Set by `DaemonPaneSession.bind`.
+    var daemon: DaemonPaneSession?
 
     /// The Claude Code session running here, as the plugin's hooks report it (#93,
     /// AgentSession.swift). Saved with the session, so a relaunch can resume it.

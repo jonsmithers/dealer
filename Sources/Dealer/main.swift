@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GhosttyRuntime.shared.start()
         AttentionNotifier.shared.start()
         Presence.start()
+        PersistentPanes.shared.start()
         NSApp.mainMenu = makeMenu()
 
         if SelfTest.enabled {
@@ -40,15 +41,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let session = SessionSnapshot.load()
+        PersistentPanes.shared.prepareRestore(session)  // #115: reattach what's still running
         if let session, !session.windows.isEmpty {
             session.windows.forEach { open(TerminalWindowController(snapshot: $0)) }
         } else {
             newWindow(nil)
         }
+        controllers.first?.adoptRecovered(PersistentPanes.shared.orphans())
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PersistentPanes.shared.quitting = true
+        PersistentPanes.shared.detachAll()  // #115: ⌘Q leaves daemon panes running
         ControlServer.shared.stop()
         Caffeinate.shared.release()
     }
@@ -57,20 +62,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Snapshot before windows start closing.
-        if !SelfTest.enabled { SessionSnapshot(windows: controllers.compactMap { $0.snapshot() }).save() }
+        saveSession()
         terminating = true
-        guard GhosttyRuntime.shared.needsConfirmQuit else { return .terminateNow }
+        guard quitNeedsConfirmation else { return quit() }
         let info = "Processes are still running. Your layout will be restored next time."
-        if Confirmation.skip("Quit Dealer?", info) { return .terminateNow }
+        if Confirmation.skip("Quit Dealer?", info) { return quit() }
         let alert = NSAlert()
         alert.messageText = "Quit Dealer?"
         alert.informativeText = info
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { return .terminateNow }
+        if alert.runModal() == .alertFirstButtonReturn { return quit() }
         terminating = false
         return .terminateCancel
     }
+
+    /// Quitting is decided: daemon panes detach from here on, whatever closes (#115).
+    private func quit() -> NSApplication.TerminateReply {
+        PersistentPanes.shared.quitting = true
+        return .terminateNow
+    }
+
+    /// Whether ⌘Q asks first: a busy local pane. Daemon panes keep running (#115), so they never
+    /// count; without any, ghostty's own answer, as before.
+    private var quitNeedsConfirmation: Bool {
+        guard PersistentPanes.shared.hasDaemonPanes else { return GhosttyRuntime.shared.needsConfirmQuit }
+        return Self.quitAsks(for: Pane.all.map(\.1))
+    }
+
+    /// A busy local pane among `panes` (the self-test checks a daemon pane never counts).
+    static func quitAsks(for panes: [Pane]) -> Bool {
+        panes.contains { $0.daemon == nil && $0.surface.needsConfirmQuit }
+    }
+
+    /// Writes session.json from the open windows (never in self-test mode).
+    func saveSession() {
+        guard !SelfTest.enabled else { return }
+        SessionSnapshot(windows: controllers.compactMap { $0.snapshot() }).save()
+    }
+
+    /// Opens a window built elsewhere (the self-test's in-process relaunch, #115).
+    func openWindow(_ wc: TerminalWindowController) { open(wc) }
 
     private func open(_ wc: TerminalWindowController) {
         wc.onClose = { [weak self] wc in

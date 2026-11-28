@@ -220,9 +220,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Pane lifecycle
 
+    /// With `[sessions] keep_panes_running` (#115) and no `remote`, the pane's program runs in
+    /// dealer-daemon (`PersistentPanes.newPane`), else locally as always. `daemon`: a pane being
+    /// reattached (session restore, Recovered).
     func makePane(workingDirectory: String?, command: String? = nil, input: String? = nil,
-                  remote: RemoteSurfaceIO? = nil) -> Pane {
-        let pane = Pane(workingDirectory: workingDirectory, command: command, input: input, remote: remote)
+                  remote: RemoteSurfaceIO? = nil, daemon: DaemonPaneSession? = nil) -> Pane {
+        let daemon = daemon ?? (remote == nil
+            ? PersistentPanes.shared.newPane(workingDirectory: workingDirectory ?? Demo.workingDirectory, command: command, input: input)
+            : nil)
+        let pane = Pane(workingDirectory: workingDirectory, command: command, input: input, remote: remote ?? daemon?.io,
+                        id: daemon?.id)
+        daemon?.bind(pane)
         pane.surface.onTitle = { [weak self, weak pane] title in
             guard let self, let pane else { return }
             let claude = Pane.claudeWorkingPrefixes.contains { title.hasPrefix($0) }
@@ -296,6 +304,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Removes a tab and its panes for good, without asking (`dealer close tab:N`, #60).
     func remove(tab: Tab) {
         guard let deck = deck(of: tab) else { return }
+        PersistentPanes.shared.closing(tab.panes)  // for good: their daemon panes end too (#115)
         if deck.tabs.count == 1 { noteClosing(deck: deck, change: .closeTab) }
         // Closing the tab you're in leaves you in its deck, on the pane the tab it shows next
         // remembers (#101); without a target, finishChange fell back to the window's first deck.
@@ -307,6 +316,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     /// Removes a pane for good (its shell exited or the user closed it).
     func remove(_ pane: Pane, change: LayoutChange = .closePane) {
+        PersistentPanes.shared.closing([pane])  // for good: a daemon pane's program ends too (#115)
         noteClosing(pane: pane, change: change)
         pane.view.removeFromSuperview()
         guard let loc = locate(pane) else { return }
@@ -410,6 +420,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
         Caffeinate.shared.update()  // a closed or moved pane may have been working (#69)
         AttentionNotifier.shared.withdrawClosed()  // a closed pane's banner goes too (#78)
+        PersistentPanes.shared.sweepSoon()  // a daemon pane that left every window by another path (#115)
+        SessionAutosave.noteChange()  // daemon panes outlive a crash: keep session.json current (#115)
     }
 
     /// Shows `ws`, hiding (not removing) the other workspaces' decks, and focuses where it was left.
@@ -452,6 +464,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Drops a workspace and every terminal in it. The window closes with its last workspace.
     func remove(workspace ws: Workspace) {
         guard workspaces.contains(where: { $0 === ws }) else { return }
+        PersistentPanes.shared.closing(ws.panes)  // its daemon panes end too (#115)
         ws.decks.forEach { $0.view.removeFromSuperview() }
         ws.root = nil
         finishChange(focus: nil, change: .closeWorkspace)
@@ -1295,6 +1308,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         guard busy else { return true }
         confirm("Close this window?", info: "Processes are still running in it.") { [weak self] in
             guard let self else { return }
+            PersistentPanes.shared.closing(self.allPanes)  // its daemon panes end too (#115)
             self.workspaces.forEach { $0.root = nil }
             self.window?.close()
         }
@@ -1302,6 +1316,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // Closing a window ends its daemon panes (#115), now: the app may quit right after its last
+        // window, too soon for the sweep. Quitting (⌘Q) never closes windows; it detaches.
+        PersistentPanes.shared.closing(allPanes)
         isClosed = true
         confirmPopover?.abandon()  // what it asked about goes with the window
         titlebarSwitcherMenu.close(restoreFocus: false)  // drops its event monitor (#96)
@@ -1320,6 +1337,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             deck.view.strip.removeFromSuperview()  // may sit in the titlebar row (#16)
             deck.view.removeFromSuperview()
         }
+        // A titlebar strip (#16) whose deck left the model just before the close (the window's last
+        // tab or pane closed) isn't among `allDecks` any more; its deck is about to be freed, and a
+        // display cycle that still laid the closed window out read it through `unowned` and crashed.
+        contentView.subviews.filter { $0 is TabStripView }.forEach { $0.removeFromSuperview() }
         for dv in windowDividers + paneDividers.values.flatMap({ $0 }) {
             dv.onDrag = nil
             dv.removeFromSuperview()
