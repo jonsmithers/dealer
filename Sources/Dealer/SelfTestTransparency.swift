@@ -60,11 +60,20 @@ extension TerminalWindowController {
             guard let dv = deckView() else { return "test tab is gone" }
             // The glass view is the window server's: an offscreen render draws a regular glass
             // opaque (a clear one blank), under the chrome fill. Leave it out of the samples, which
-            // are about what the chrome itself draws.
-            let glassView = contentView.backdrop.glassView
-            let glassWasHidden = glassView?.isHidden ?? false
-            glassView?.isHidden = true
-            defer { glassView?.isHidden = glassWasHidden }
+            // are about what the chrome itself draws. Take it out of the view tree for the samples,
+            // then put the same view back in its place: hiding it isn't enough, a hidden regular
+            // glass still renders opaque into `cacheDisplay` (macOS 27.2.1, #120).
+            let backdrop = contentView.backdrop
+            let glassView = backdrop.glassView
+            if let g = glassView, g.superview === backdrop, let i = backdrop.subviews.firstIndex(of: g) {
+                let above = i + 1 < backdrop.subviews.count ? backdrop.subviews[i + 1] : nil
+                g.removeFromSuperview()
+                defer { backdrop.addSubview(g, positioned: .below, relativeTo: above) }
+                return sampleChrome(dv, alpha: a)
+            }
+            return sampleChrome(dv, alpha: a)
+        }
+        func sampleChrome(_ dv: DeckView, alpha a: CGFloat) -> String? {
             func at(_ c: NSColor) -> NSColor { c.withAlphaComponent(c.alphaComponent * a) }
             var p: [String?] = []
             // Tabs are the exception: fully opaque at any opacity (#67 follow-up), with a solid
