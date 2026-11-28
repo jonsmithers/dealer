@@ -299,7 +299,6 @@ extension TerminalWindowController {
             daemon.clearWritten()
             let before = daemon.resizes.count
             let original = ghostty_surface_size(s)
-            defer { ghostty_surface_set_size(s, original.width_px, original.height_px) }  // back to the layout's size
             let scale = pane().surface.window?.backingScaleFactor ?? 2
             ghostty_surface_set_size(s, UInt32(600 * scale), UInt32(300 * scale))
             let ok = SelfTest.waitUntil(timeout: 3) { daemon.resizes.count > before && daemon.writtenText.contains("\u{1B}[48;") }
@@ -308,6 +307,16 @@ extension TerminalWindowController {
             let last = daemon.resizes.last.map { "\($0.columns)x\($0.rows)" }
             problem = ok && last == want ? nil
                 : "resizes \(daemon.resizes), want \(want), written \"\(esc(daemon.writtenText))\""
+            // Back to the layout's size, and wait until that resize has gone out: it's coalesced
+            // (25 ms) on the io thread, so its 2048 report would otherwise land in the next step's
+            // writes, ahead of what that step waits for.
+            ghostty_surface_set_size(s, original.width_px, original.height_px)
+            let report = "\u{1B}[48;\(original.rows);\(original.columns);"
+            if let w = SelfTest.waitUntil("the resize back to \(original.columns)x\(original.rows)", timeout: 3, {
+                daemon.resizes.last.map { $0.columns == original.columns && $0.rows == original.rows } == true
+                    && daemon.writtenText.contains(report)
+            }) { problem = problem ?? w }
+            daemon.io.outbound.sync {}  // nothing it queued is still on its way
         }
 
         let pb = NSPasteboard(name: NSPasteboard.Name("dealer-selftest-remote-\(getpid())"))
@@ -335,7 +344,8 @@ extension TerminalWindowController {
             let before = Confirmation.autoAccepted.count
             daemon.feed("\u{1B}]52;c;?\u{07}")
             let want = "\u{1B}]52;c;" + Data("remote-ok".utf8).base64EncodedString()
-            let ok = SelfTest.waitUntil(timeout: 5) { daemon.writtenText.hasPrefix(want) }
+            // Among the writes, wherever it lands: a report (focus, 2048) may go out around it.
+            let ok = SelfTest.waitUntil(timeout: 5) { daemon.writtenText.contains(want + "\u{1B}\\") }
             problem = ok && Confirmation.autoAccepted.count == before + 1 ? nil
                 : "written \"\(esc(daemon.writtenText))\", \(Confirmation.autoAccepted.count - before) question(s)"
             try? fm.removeItem(atPath: cbConfig)
@@ -461,12 +471,17 @@ extension TerminalWindowController {
             guard let s = s() else { return }
             var bad: [String] = []
             if !SelfTest.waitUntil(timeout: 3, { ghostty_surface_process_exited(s) }) { bad.append("not marked exited") }
+            // Writes from before the exit (the focus report from the previous step's tab switch)
+            // may still be on their way: let them land, then nothing more may go out.
+            daemon.io.outbound.sync {}
+            daemon.clearWritten()
             _ = SelfTest.waitUntil(timeout: 0.3) { pane().view.window == nil }  // must not close on its own
             if pane().view.window == nil { bad.append("closed on its own") }
             let text = screen()
             if text.contains("failed to launch") || text.contains("Process exited") { bad.append("this side drew an exit message") }
             key("q", kVK_ANSI_Q)
             if !SelfTest.waitUntil(timeout: 5, { pane().view.window == nil }) { bad.append("a key didn't close it") }
+            daemon.io.outbound.sync {}
             if !daemon.written.isEmpty { bad.append("wrote \"\(esc(daemon.writtenText))\" after the exit") }
             problem = problems(bad)
         }
