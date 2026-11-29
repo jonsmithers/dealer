@@ -74,12 +74,33 @@ enum CLIDaemon {
                 return Daemon(socket: socket, status: st, panes: try c.list().sorted { $0.id < $1.id }, generation: gen,
                               mine: socket == own)
             } catch DaemonProtocolError.system(_, let code) where code == ENOENT || code == ECONNREFUSED {
+                if code == ECONNREFUSED, removeIfStale(socket) {
+                    FileHandle.standardError.write(Data("dealer: removed the socket of a daemon that's gone: \(socket)\n".utf8))
+                }
                 return nil
             } catch {
                 FileHandle.standardError.write(Data("dealer: the daemon at \(socket) didn't answer: \(error)\n".utf8))
                 return nil
             }
         }
+    }
+
+    /// A socket nothing listens on, left by a daemon that died (#118 keeps one per generation),
+    /// is removed when it's safely stale: its generation's lock file exists, nobody holds its flock
+    /// (we take it, so no daemon of that generation can start meanwhile: a daemon takes the lock
+    /// before it binds), and the pid written in it is dead. The lock file stays (removing it could
+    /// let two daemons lock different inodes). True when removed.
+    static func removeIfStale(_ socket: String) -> Bool {
+        guard socket.hasSuffix(".sock") else { return false }
+        let lock = String(socket.dropLast(5)) + ".lock"
+        let fd = open(lock, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }  // also releases the flock
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }  // a daemon holds it
+        let text = (try? String(contentsOfFile: lock, encoding: .utf8)) ?? ""
+        let pid = text.split(separator: "\n").first { $0.hasPrefix("pid ") }.flatMap { Int32($0.dropFirst(4)) } ?? 0
+        guard pid <= 0 || !isRunning(pid) else { return false }
+        return unlink(socket) == 0
     }
 
     // MARK: status

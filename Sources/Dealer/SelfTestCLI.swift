@@ -459,6 +459,24 @@ extension TerminalWindowController {
             harness = nil
             return problem
         }) {}
+        t.step("cli: daemon status removes the socket of a daemon that died (#118 leaves one per generation)", nil, {
+            guard let h = harness else { return "couldn't start a test daemon" }
+            let sock = h.paths.socket
+            let had = FileManager.default.fileExists(atPath: sock)
+            let (s1, o1, e1) = daemonCLI(["status"])
+            let problem = all(had ? nil : "a killed daemon should have left its socket",
+                              s1 == 1 && o1.contains("not running") && e1.contains("removed the socket") ? nil : "status: \(s1) \(o1) \(e1)",
+                              FileManager.default.fileExists(atPath: sock) ? "the stale socket should be gone" : nil,
+                              FileManager.default.fileExists(atPath: h.paths.lock) ? nil : "the lock file should stay")
+            _ = h.stop()
+            harness = nil
+            return problem
+        }) {
+            guard let h = try? DaemonHarness() else { return }
+            harness = h
+            Darwin.kill(h.pid, SIGKILL)
+            _ = SelfTest.waitUntil(timeout: 5) { h.reapIfExited() }
+        }
         // #60: `close tab:N` never asks (a sheet would leave the reply pending, or the tab open on
         // Cancel), and the tab is gone when the reply arrives.
         var closeTabBusy = false

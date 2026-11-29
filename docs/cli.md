@@ -232,7 +232,8 @@ talks to it directly over its socket in `~/Library/Application Support/Dealer/da
 (`DEALER_DAEMON_DIR` replaces the directory, for tests), never through the app. Since #118 each
 generation (protocol, Ghostty commit, runtime patch) has its own daemon there, so after an update
 an older build's may still serve its panes: `status` and `list` show every one, and `stop` stops
-them all.
+them all. A socket left by a daemon that died (nothing listens, its lock is free and its pid gone)
+is removed as `status`, `list` or `stop` passes it, with a note on stderr.
 
 ```sh
 $ dealer daemon status
