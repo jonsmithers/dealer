@@ -58,6 +58,8 @@ workspaces, type into them, focus, resize, rename, color, list, and notify.
 | `run [--here] [--split \| --tab] [--size 12\|30%] [--keep] [--quiet] [--focus] [--title T] [--cwd DIR] [--] CMD...` | Runs CMD as a background job next to the caller (see below) and prints the job's pane ID. Routes to the workspace that best fits `$PWD`. One argument is a shell string; several are an argv, each word shell-quoted. |
 | `events [--no-snapshot]` | Streams changes as one JSON object per line until Dealer quits or you disconnect (see [Events](#events)). Exits 3 when Dealer ends the stream, so a client knows to reconnect. |
 | `diagnose [--leaks]` | Writes a memory diagnostics report to `~/Library/Logs/Dealer/` and prints its path (Help › Capture Memory Diagnostics… does the same). It holds counts and sizes only, no titles, cwds or terminal contents. `--leaks` also runs `leaks`, which is slow, pauses Dealer, and can quote leaked memory. It also says on stderr whether the notification log is on, where it is and how big. See [diagnostics.md](diagnostics.md). |
+| `daemon status\|list [--json]` | Asks dealer-daemon, the process that keeps [persistent panes](#persistent-panes-dealer-daemon) running, directly (not the app), so it works while Dealer is closed. `status` prints whether it runs (exit 1 when it doesn't), its pid, socket, protocol and libghostty-vt version, and its pane counts. `list` prints one line per daemon pane: id, the child's pid, grid, attached/detached/exited, the foreground program, cwd and title. |
+| `daemon stop [--yes]` | Stops dealer-daemon, which **kills every persistent pane's program** (Dealer's windows lose those panes). While panes run it asks first on a terminal, and without one it refuses unless you pass `--yes`. Does nothing when no daemon runs. |
 | `job-done STATUS` | Internal: the tail `run` types into the job's shell. Reports STATUS and exits with it. |
 | `agent-session [AGENT ID [--transcript PATH] \| --end AGENT ID]` | The coding-agent session a pane is running, which Dealer resumes when it restores the session at launch (#93, `[agent] restore_sessions`). The bundled Claude Code plugin calls it: `SessionStart` records `claude ID` with its transcript (replacing any earlier one: startup, `/resume`, `/clear` and compaction all report), `SessionEnd` calls `--end claude ID`, which forgets it only while it is still that ID. AGENT is `claude`; ID is the session's id (letters, digits, `-`, `_`, `.`). With no arguments it prints the pane's session (`claude ID`), or nothing. `list --json` shows it as each pane's `agent_session` (`{agent, id, transcript}` or `null`). |
 
@@ -222,6 +224,37 @@ and OSC 7501 status, which show as the usual working marks.
 **No macOS notifications while Dealer is closed**: the daemon has no bundle identity, and on
 reopening, old events only set marks (a burst of banners at launch would be noise). With
 `[notifications] log = true` the log records each one, as `away:` events.
+## Persistent panes (dealer-daemon)
+
+With `[sessions] keep_panes_running = true`, each new pane's program runs in `dealer-daemon`,
+which Dealer starts on demand and which outlives the app (see the README). `dealer daemon`
+talks to it directly over its socket in `~/Library/Application Support/Dealer/daemon/`
+(`DEALER_DAEMON_DIR` replaces the directory, for tests), never through the app. Since #118 each
+generation (protocol, Ghostty commit, runtime patch) has its own daemon there, so after an update
+an older build's may still serve its panes: `status` and `list` show every one, and `stop` stops
+them all.
+
+```sh
+$ dealer daemon status
+dealer-daemon: running
+  pid: 4242
+  socket: ~/Library/Application Support/Dealer/daemon/daemon-1a2b3c4d5e.sock
+  generation: p1-83fb95624b04-dealer.2 (this build's)
+  protocol: 1
+  libghostty-vt: 0.1.0-dealer.2+83fb95624b04
+  panes: 3 (3 running, 0 exited; 2 attached)
+  …
+$ dealer daemon stop          # asks, since panes run
+$ dealer daemon stop --yes    # for scripts
+```
+
+- **Hidden panes are placeholders until shown (#117).** After a relaunch, a daemon pane in a
+  workspace or tab that isn't on screen isn't attached yet: it shows the daemon's title, cwd and
+  marks, and its close question works from the daemon's state. It attaches (snapshot, then live
+  output) the first time it's shown. In `list --json` such a pane has `"placeholder": true`, and
+  its `columns`, `rows`, `tty` and processes come from the daemon. `send-text`, `read` and `run`
+  on a placeholder attach it first, so they work as on any pane. A placeholder with something
+  waiting from while Dealer was closed (see above) attaches at launch, still hidden, so its marks show.
 
 ## Protocol
 

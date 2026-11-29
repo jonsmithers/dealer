@@ -234,8 +234,11 @@ final class ControlEvents {
                                 let size = ghostty_surface_size(s)
                                 f["columns"] = Int(size.columns)
                                 f["rows"] = Int(size.rows)
-                                let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
-                                f["foreground"] = Int(fg)
+                                f["foreground"] = Int(p.surface.foregroundPID)
+                            } else if let g = p.surface.placeholderGrid {  // lazy attach (#117)
+                                f["columns"] = g.columns
+                                f["rows"] = g.rows
+                                f["foreground"] = Int(p.surface.foregroundPID)
                             }
                             f["cwd"] = p.pwd ?? NSNull()
                             if withProcesses {
@@ -297,12 +300,7 @@ final class ControlEvents {
 
     /// pid and whether it is in the foreground group, for each process on the pane's tty.
     private static func processes(of p: Pane, _ table: [dev_t: [ProcessTree.Proc]]) -> [[Int]] {
-        guard let s = p.surface.surface else { return [] }
-        let name = ghostty_surface_tty_name(s)
-        defer { ghostty_string_free(name) }
-        guard let ptr = name.ptr else { return [] }
-        let tty = String(decoding: UnsafeRawBufferPointer(start: ptr, count: Int(name.len)), as: UTF8.self)
-        guard let dev = ProcessTree.device(ofTTY: tty) else { return [] }
+        guard let tty = p.surface.ttyName, let dev = ProcessTree.device(ofTTY: tty) else { return [] }
         return (table[dev] ?? []).sorted { $0.pid < $1.pid }.map { [Int($0.pid), $0.pgid == $0.tpgid ? 1 : 0] }
     }
 }

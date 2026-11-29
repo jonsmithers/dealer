@@ -216,7 +216,7 @@ enum ProgressSource {
 
     static func currentForeground(of pane: Pane) -> Int32 {
         if let o = currentForegroundOverride { return o(pane) }
-        return pane.surface.surface.map { Int32(truncatingIfNeeded: ghostty_surface_foreground_pid($0)) } ?? 0
+        return pane.surface.foregroundPID
     }
 
     /// (Re)starts the pane's timer after a report, or stops it once progress is off.

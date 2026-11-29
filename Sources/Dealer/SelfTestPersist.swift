@@ -220,8 +220,11 @@ extension TerminalWindowController {
             guard let p = ws.panes.first else { return "Recovered is empty" }
             return all(ws.panes.count == 1 ? nil : "only the orphan should be recovered, got \(ws.panes.map(\.id))",
                        p.id == orphan ? nil : "the recovered pane should be \(orphan), got \(p.id)",
-                       p.daemon != nil ? nil : "it should be attached",
+                       // Out of view, it's a placeholder (#117) until something needs its terminal:
+                       // reading the screen attaches it.
+                       p.daemon?.state == .deferred && p.surface.surface == nil ? nil : "it should wait unattached until shown",
                        SelfTest.waitUntil("its output", timeout: 10) { screen(p).contains("orphan-42") },
+                       p.daemon?.state == .attached ? nil : "reading it should have attached it",
                        w.activeWorkspace !== ws ? nil : "the view should stay where it was")
         }) {
             guard let w = win, let c = pp.daemonControl, let id = try? c.allocateIDs(1).first,

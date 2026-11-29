@@ -6,7 +6,7 @@ import Foundation
 enum CLI {
     static let commands: Set<String> = [
         "identify", "list", "ls", "find", "create", "new", "send-text", "send", "read", "focus", "resize",
-        "rename", "color", "notify", "status", "close", "run", "job-done", "agent-session", "diagnose", "events", "help", "--help", "-h",
+        "rename", "color", "notify", "status", "close", "run", "job-done", "agent-session", "diagnose", "events", "daemon", "help", "--help", "-h",
     ]
 
     /// True when this process should act as the CLI rather than launch the app.
@@ -68,6 +68,10 @@ enum CLI {
       diagnose [--leaks]                         write a memory diagnostics report (safe to attach to
                                                  an issue) and print its path; --leaks also runs
                                                  `leaks` (slow, pauses Dealer)
+      daemon status|list [--json]                dealer-daemon (persistent panes), asked directly, so
+                                                 it works while Dealer is closed
+      daemon stop [--yes]                        stop it, killing every persistent pane's program;
+                                                 asks first when panes run (--yes: don't)
 
     Environment: DEALER_SOCKET (socket path), DEALER_PANE_ID (default target).
     While Dealer is closed, notify, agent-session and job-done from a pane that keeps running
@@ -87,6 +91,8 @@ enum CLI {
             print(usage)
             return 0
         }
+        // Straight to dealer-daemon, never the app's socket (#117).
+        if first == "daemon" { return CLIDaemon.run(args) }
         do {
             let (cmd, reqArgs, output) = try parse(first, args)
             let env = ProcessInfo.processInfo.environment

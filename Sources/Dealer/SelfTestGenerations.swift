@@ -213,8 +213,9 @@ extension TerminalWindowController {
             let toOwn = pp.daemonControl?.welcome
             return all(pp.generation.protocolVersion == 2 ? nil : "the app should pose as protocol 2",
                        p.daemon?.daemon == DaemonEndpoint(generation: p1, format: .snapshot) ? nil : "attached to \(String(describing: p.daemon?.daemon))",
-                       p.surface.remote != nil ? nil : "it should be a remote surface",
+                       // Out of view it's a placeholder (#117); reading the screen attaches it.
                        SelfTest.waitUntil("its output", timeout: 10) { screen(p).contains("gen-compat-21") },
+                       p.surface.remote != nil ? nil : "it should be a remote surface",
                        toOld?.welcome.protocolVersion == 1 && toOld?.welcome.nativeProtocolVersion == 1 ? nil : "a [2, 1] client and a protocol-1 daemon should speak 1",
                        toOwn?.protocolVersion == 2 && toOwn?.daemonGeneration == pp.generation ? nil : "the app's own daemon should speak 2 as \(pp.generation)",
                        w.focusedPane?.daemon?.daemon.generation == pp.generation ? nil : "the window's pane should be in the app's own daemon")

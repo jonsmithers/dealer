@@ -1,4 +1,5 @@
 import AppKit
+import DealerDaemonProtocol
 import GhosttyKit
 
 /// Memory diagnostics (#43): one text report with what's useful for "Dealer is using N GB" and
@@ -70,6 +71,7 @@ enum Diagnostics {
         section("Process memory", processLines())
         section("Objects", objectLines())
         section("Panes", paneLines())
+        section("Persistent panes (dealer-daemon)", daemonLines())
         section("vmmap --summary", tool("/usr/bin/vmmap", ["--summary", "\(getpid())"], timeout: 60))
         section("heap (classes by size, top 60)", Array(tool("/usr/bin/heap", ["-q", "-s", "\(getpid())"], timeout: 60).prefix(70)))
         if options.leaks {
@@ -232,6 +234,7 @@ enum Diagnostics {
                             var s = "pane \(n): window \(wi + 1) workspace \(si + 1) deck \(di + 1) tab \(ti + 1)"
                                 + (shown ? " visible" : " hidden")
                                 + (shown && !p.surface.windowVisible ? " window-occluded" : "")  // #54
+                            if p.daemon != nil { s += p.surface.isPlaceholder ? " daemon placeholder" : " daemon" }
                             if let surface = p.surface.surface {
                                 let z = ghostty_surface_size(surface)
                                 s += " grid \(z.columns)x\(z.rows) px \(z.width_px)x\(z.height_px) cell \(z.cell_width_px)x\(z.cell_height_px)"
@@ -248,6 +251,48 @@ enum Diagnostics {
         }
         lines.append("(libghostty's C API reports no per-surface memory or scrollback usage; sizes above are the grid and drawable)")
         return lines
+    }
+
+    // MARK: Persistent panes (#117)
+
+    /// Whether the daemon runs, its pid, versions and pane count, and how this app holds its panes.
+    /// Counts only: no pane titles, cwds, commands, environment or contents.
+    static func daemonLines() -> [String] {
+        let pp = PersistentPanes.shared
+        let states = pp.sessions.values.map(\.state)
+        var lines = [
+            "keep_panes_running: \(Settings.keepPanesRunning ? "on" : "off")",
+            "this launch: " + (pp.problem == nil ? "ok" : "off (dealer-daemon couldn't be started or reached; the banner shows why)"),
+            "this app's daemon panes: \(states.filter { $0 == .attached }.count) attached, "
+                + "\(states.filter { $0 == .deferred }.count) placeholders (not shown yet, #117), "
+                + "\(states.filter { $0 == .elsewhere }.count) open elsewhere",
+        ]
+        guard let c = try? DaemonConnection(socket: pp.paths.socket, client: "Dealer diagnostics", timeout: 2) else {
+            lines.append("daemon: not running")
+            return lines
+        }
+        defer { c.close() }
+        guard let st = try? c.status() else {
+            lines.append("daemon: running, pid \(c.welcome.daemonPID), but didn't answer status")
+            return lines
+        }
+        let panes = (try? c.list()) ?? []
+        lines.append("daemon: running, pid \(st.daemonPID)" + (pp.spawnedPID == st.daemonPID ? " (started by this app)" : ""))
+        lines.append("daemon protocol: \(st.protocolVersion), libghostty-vt: \(st.vtVersion)")
+        // #118 (daemon generations) adds the generation here.
+        lines.append("daemon panes: \(st.panes) (\(panes.filter { $0.exit == nil }.count) running, \(panes.filter(\.attached).count) attached), connections: \(max(st.clients - 1, 0))")
+        lines.append("daemon signature check: \(st.signatureCheck)")
+        if let f = Self.footprint(of: st.daemonPID) { lines.append("daemon phys_footprint: \(mb(f))") }
+        return lines
+    }
+
+    /// Another process's phys_footprint (one of ours: same user).
+    static func footprint(of pid: pid_t) -> UInt64? {
+        var info = rusage_info_v4()
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        return ok == 0 ? info.ri_phys_footprint : nil
     }
 
     // MARK: Tools

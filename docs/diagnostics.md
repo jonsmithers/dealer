@@ -25,6 +25,12 @@ a few seconds. Attach the file to a GitHub issue (for example #43).
   *numbers*, whether the layout shows it (`visible`/`hidden`; `window-occluded` when its window is
   minimized, covered or on another Space), its grid (columns × rows), its pixel and cell size, and
   whether a process is running in it.
+- **Persistent panes:** whether `[sessions] keep_panes_running` is on and working this launch,
+  how many of this app's daemon panes are attached and how many are placeholders (#117: restored
+  out of view, not attached yet), and whether `dealer-daemon` runs: its pid, protocol and
+  libghostty-vt version, its pane counts, its signature-check mode and its `phys_footprint`.
+  Counts only, never pane titles, cwds, commands or environment. Each pane line also says
+  `daemon` or `daemon placeholder`.
 - **`vmmap --summary`** of Dealer (memory by region type: IOSurface and IOAccelerator are
   terminal renderer memory, MALLOC is ordinary heap).
 - **`heap -s`:** the first 60 rows of Dealer's heap objects by class, by total size.
@@ -52,3 +58,7 @@ and costs a few MB (#43, Ghostty since c4e16970a). A pane that was created hidde
 keeps one window-sized buffer until it's first shown (#53). Scrollback adds at most ghostty's
 `scrollback-limit` per pane (10 MB by default). libghostty's C API doesn't report memory per
 surface, so the report can't break that down per pane. It lists each pane's pixel size instead.
+
+With persistent panes, a placeholder (a pane restored out of view, #117) has no surface at all
+until it's first shown. `dealer-daemon` keeps each pane's headless terminal and compresses idle
+scrollback: about 14 MB for 20 panes with 30,000 lines each, measured on #117.

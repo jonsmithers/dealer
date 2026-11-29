@@ -178,7 +178,7 @@ extension TerminalWindowController {
                 // its agent session goes on, so it's carried over.
                 if let record = ps.daemonPane, let session = PersistentPanes.shared.restore(record) {
                     let p = makePane(workingDirectory: ps.pwd, daemon: session)
-                    p.shellTitle = ps.title
+                    p.shellTitle = p.shellTitle ?? ps.title  // the daemon's title, when it has one (#117)
                     p.agentSession = ps.agentSession
                     if let job = ps.job { ControlJobs.restore(job, for: p) }  // #116
                     if ps.focused { focus = p }

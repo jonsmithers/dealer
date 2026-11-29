@@ -119,7 +119,7 @@ enum ControlJobs {
         jobs = jobs.filter { ControlHandler.pane(id: $0.key) != nil }
         jobs[pane.id] = Job(command: command, notify: args["notify"] as? Bool ?? true,
                             closeOnSuccess: args["close"] as? Bool ?? Settings.jobCloseOnSuccess, cwd: cwd)
-        if let s = pane.surface.surface {
+        if let s = pane.surface.liveSurface {
             pane.surface.perform("text:" + ControlHandler.escapeForBinding(" \(command); \"$DEALER_CLI\" job-done $?"))
             try ControlHandler.parseKey("enter").send(to: s)
         }

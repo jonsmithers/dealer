@@ -1,4 +1,5 @@
 import AppKit
+import DealerDaemonProtocol
 import GhosttyKit
 
 // MARK: - Self-test section: scripting CLI / control socket (issue #5)
@@ -363,7 +364,8 @@ extension TerminalWindowController {
             let paneLines = report.split(separator: "\n").filter { $0.hasPrefix("pane ") }.count
             let panes = self.workspaces.flatMap(\.panes).count
             return all(reportPath.hasPrefix(Diagnostics.directory.path) ? nil : "report at \(reportPath), not in \(Diagnostics.directory.path)",
-                       ["## Versions", "## Process memory", "phys_footprint:", "## Objects", "## Panes", "## vmmap --summary", "## heap"]
+                       ["## Versions", "## Process memory", "phys_footprint:", "## Objects", "## Panes", "## Persistent panes (dealer-daemon)",
+                         "keep_panes_running: off", "daemon: not running", "## vmmap --summary", "## heap"]
                            .filter { !report.contains($0) }.map { "report lacks \($0)" }.first,
                        report.contains("## leaks") ? "leaks must be opt-in" : nil,
                        paneLines >= panes ? nil : "report lists \(paneLines) panes, the windows hold \(panes)",
@@ -373,6 +375,90 @@ extension TerminalWindowController {
             report = (try? String(contentsOfFile: reportPath, encoding: .utf8)) ?? ""
             try? FileManager.default.removeItem(atPath: reportPath)
         }
+        // #117: `dealer daemon status|list|stop`, from the binary, against a daemon of the test's
+        // own (DEALER_DAEMON_DIR), never the user's: they talk to dealer-daemon, not to the app.
+        var harness: DaemonHarness?
+        var daemonPane: DaemonPaneID = 0
+        var sleepPID: Int32 = 0
+        func daemonCLI(_ args: [String], stdin: String? = nil, tty: Bool = false) -> (Int32, String, String) {
+            guard let h = harness else { return (-1, "", "no daemon") }
+            let exe = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+            let p = Process()
+            if tty {
+                // `script` gives the CLI a terminal, so `stop` asks; the answer comes through it.
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+                p.arguments = ["-q", "/dev/null", exe.path, "daemon"] + args
+            } else {
+                p.executableURL = exe
+                p.arguments = ["daemon"] + args
+            }
+            var env = ProcessInfo.processInfo.environment
+            env["DEALER_DAEMON_DIR"] = h.paths.directory
+            env["DEALER_SOCKET"] = tmp + "/no-app.sock"  // never the user's app
+            env.removeValue(forKey: "DEALER_SELFTEST")
+            p.environment = env
+            let out = Pipe(), err = Pipe(), input = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            p.standardInput = input
+            do { try p.run() } catch { return (-1, "", "\(error)") }
+            if let stdin { input.fileHandleForWriting.write(Data(stdin.utf8)) }
+            try? input.fileHandleForWriting.close()
+            _ = SelfTest.waitUntil(timeout: 10) { !p.isRunning }
+            if p.isRunning { p.terminate(); return (-1, "", "timed out") }
+            return (p.terminationStatus, String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+                    String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+        t.step("cli: daemon status and list ask dealer-daemon directly (a temp one, with a running pane)", nil, {
+            guard let h = harness, daemonPane != 0 else { return "couldn't start a test daemon" }
+            let (s1, o1, e1) = daemonCLI(["status"])
+            let (s2, o2, e2) = daemonCLI(["list", "--json"])
+            let (s3, o3, _) = daemonCLI(["status", "--json"])
+            let listed = (try? JSONSerialization.jsonObject(with: Data(o2.utf8))) as? [String: Any]
+            let row = (listed?["panes"] as? [[String: Any]])?.first
+            let st = (((try? JSONSerialization.jsonObject(with: Data(o3.utf8))) as? [String: Any])?["daemons"] as? [[String: Any]])?.first
+            sleepPID = Int32(row?["pid"] as? Int ?? 0)
+            return all(s1 == 0 && o1.contains("dealer-daemon: running") && o1.contains("pid: \(h.pid)") && o1.contains("panes: 1 (1 running")
+                           && o1.contains("generation: \(PersistentPanes.shared.generation.token) (this build's)")
+                           ? nil : "status: \(s1) \(o1.debugDescription) \(e1)",
+                       s2 == 0 && row?["id"] as? Int == Int(daemonPane) && row?["attached"] as? Bool == false && sleepPID > 0
+                           ? nil : "list --json: \(s2) \(o2.prefix(300)) \(e2)",
+                       s3 == 0 && st?["pid"] as? Int == Int(h.pid) && st?["this_build"] as? Bool == true
+                           && st?["generation"] as? String == PersistentPanes.shared.generation.token
+                           ? nil : "status --json: \(s3) \(o3.prefix(300))")
+        }) {
+            do {
+                let h = try DaemonHarness()
+                harness = h
+                daemonPane = try h.control.allocateIDs(1)[0]
+                try h.control.spawn(id: daemonPane, plan: DaemonLaunchPlan(argv: ["/bin/sleep", "600"], env: ["PATH=/usr/bin:/bin"]),
+                                    terminal: PersistentPanes.terminalConfig(size: DaemonGridSize(cols: 80, rows: 24)))
+            } catch { print("      !! \(error)") }
+        }
+        t.step("cli: daemon stop asks while panes run: no terminal refuses, \"n\" keeps it", nil, {
+            guard let h = harness else { return "no daemon" }
+            let (s1, _, e1) = daemonCLI(["stop"])
+            let (s2, o2, e2) = daemonCLI(["stop"], stdin: "n\n", tty: true)
+            return all(s1 == 1 && e1.contains("--yes") && e1.contains("kills") ? nil : "stop without a terminal should refuse: \(s1) \(e1)",
+                       s2 == 1 && (o2 + e2).contains("Stop it? [y/N]") ? nil : "stop on a terminal should ask, and \"n\" keep it: \(s2) \((o2 + e2).suffix(200).debugDescription)",
+                       !h.reapIfExited() && Darwin.kill(h.pid, 0) == 0 ? nil : "the daemon should still run",
+                       sleepPID > 0 && Darwin.kill(sleepPID, 0) == 0 ? nil : "its pane's program should still run")
+        }) {}
+        t.step("cli: daemon stop --yes stops it and its panes' programs; status then says not running", nil, {
+            guard let h = harness else { return "no daemon" }
+            let (s1, o1, e1) = daemonCLI(["stop", "--yes"])
+            let gone = SelfTest.waitUntil(timeout: 5) { h.reapIfExited() }
+            let (s2, o2, _) = daemonCLI(["status"])
+            let (s3, o3, _) = daemonCLI(["stop"])
+            let problem = all(s1 == 0 && o1.contains("stopped dealer-daemon \(h.pid)") ? nil : "stop --yes: \(s1) \(o1) \(e1)",
+                              gone ? nil : "the daemon should have exited",
+                              SelfTest.waitUntil(timeout: 5) { Darwin.kill(sleepPID, 0) != 0 } ? nil : "sleep \(sleepPID) should have ended",
+                              s2 == 1 && o2.contains("not running") ? nil : "status after stop: \(s2) \(o2)",
+                              s3 == 0 && o3.contains("isn't running") ? nil : "stop with no daemon is a no-op: \(s3) \(o3)")
+            _ = h.stop()
+            harness = nil
+            return problem
+        }) {}
         // #60: `close tab:N` never asks (a sheet would leave the reply pending, or the tab open on
         // Cancel), and the tab is gone when the reply arrives.
         var closeTabBusy = false

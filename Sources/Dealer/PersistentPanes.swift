@@ -94,6 +94,9 @@ final class DaemonStreamSlot: @unchecked Sendable {
 /// stream handler does on `queue` (feeding the surface, pushing process info).
 final class DaemonPaneSession {
     enum State: Equatable {
+        /// Restored out of view (#117, lazy attach): no connection, no surface. The pane is a
+        /// placeholder showing `info` until the layout first shows it (`wake`).
+        case deferred
         /// Attached and streaming (or about to: `bind` starts the stream).
         case attached
         /// Another client attached to it (`replaced`): shown as elsewhere, never fought over.
@@ -123,6 +126,9 @@ final class DaemonPaneSession {
     /// What happened while no app was attached (#116), from the attach reply; replayed once the
     /// pane exists (`bind`) and the stream starts.
     private var away: DaemonAwayReport?
+    /// What the daemon's `list` said about a deferred pane (#117): the placeholder's title, cwd,
+    /// marks, and its busy and process answers. Nil for a pane attached at once.
+    private(set) var info: DaemonPaneInfo?
 
     init(id: Int, waitAfterCommand: Bool, attachment: DaemonAttachment, daemon: DaemonEndpoint) {
         self.id = id
@@ -139,6 +145,27 @@ final class DaemonPaneSession {
     /// whose screen is fed as output when the stream starts.
     private static func surfaceSnapshot(_ a: DaemonAttachment) -> Data? { a.format == .snapshot ? a.snapshot : nil }
 
+    /// A deferred session (#117): attaches only when its pane is first shown (`wake`). `io` is a
+    /// stand-in until then; nothing creates a surface from it.
+    init(id: Int, waitAfterCommand: Bool, deferred info: DaemonPaneInfo, daemon: DaemonEndpoint) {
+        self.id = id
+        self.waitAfterCommand = waitAfterCommand
+        self.daemon = daemon
+        self.info = info
+        state = .deferred
+        exited = info.exit != nil
+        queue = DispatchQueue(label: "dealer.persist.pane.\(id)")
+        io = RemoteSurfaceIO()
+    }
+
+    /// `info`, fresh from the daemon while the pane is a placeholder (a close question asks long
+    /// after the restore): nil once the daemon no longer has the pane.
+    var currentInfo: DaemonPaneInfo? {
+        guard state == .deferred else { return info }
+        if let all = PersistentPanes.shared.cachedList(daemon) { info = all[UInt64(id)] }
+        return info
+    }
+
     private func wire(_ io: RemoteSurfaceIO) {
         io.waitAfterCommand = waitAfterCommand
         let slot = self.slot
@@ -152,11 +179,17 @@ final class DaemonPaneSession {
     }
 
     /// The pane exists (its surface was made from `io`): start the stream, then replay what
-    /// happened while it was detached. The one place a pane's stream first starts, so a deferred
-    /// (lazy, #117) attach replays when it really attaches.
+    /// happened while it was detached. The one place a pane's stream first starts. A deferred
+    /// session's pane (#117) is a placeholder: its first `bind` only links the two and shows the
+    /// daemon's metadata, and `wake` binds again once attached, which starts and replays.
     func bind(_ pane: Pane) {
         self.pane = pane
         pane.daemon = self
+        if state == .deferred {
+            pane.surface.onFirstShow = { [weak self] in self?.wake() }
+            showPlaceholder(pane)
+            return
+        }
         if attachment?.format == .vt {
             // VT (#118) must be parsed at the grid it was formatted at (its cursor positions count
             // from the screen's top), and a new surface's terminal takes its laid-out grid only
@@ -203,6 +236,88 @@ final class DaemonPaneSession {
         guard let report = away, let pane else { return }
         away = nil
         AwayReplay.replay(report, on: pane, fresh: fresh)
+    }
+
+    /// Lazy attach (#117): the placeholder was shown (or something needs its terminal). Attaches
+    /// at the daemon's grid, makes the surface from the snapshot in the same view, and binds.
+    func wake() {
+        guard state == .deferred, let pane else { return }
+        let size = info?.size ?? DaemonGridSize(cols: 80, rows: 24)
+        do {
+            let a = try PersistentPanes.shared.attachConnection(id: id, size: size, daemon: daemon)
+            let next = RemoteSurfaceIO(initialSnapshot: Self.surfaceSnapshot(a))
+            wire(next)
+            io = next
+            attachment = a
+            away = a.away
+            state = .attached
+            pane.surface.attachDeferred(next)
+            bind(pane)
+        } catch {
+            NSLog("Dealer: couldn't attach pane \(id) on first show: \(PersistentPanes.describe(error))")
+            state = .lost
+            exited = true
+            PersistentPanes.shared.forget(self)
+            if let e = error as? DaemonError, e.code == "exited" {
+                // It ended while out of view, and the daemon kept only its exit record: forget that.
+                PersistentPanes.shared.killDetached(id, daemon: daemon)
+                let code = e.exit.map { " (exit code \($0.exitCode))" } ?? ""
+                pane.surface.showPlaceholderMessage("This pane's program ended while it was out of view\(code).")
+            } else {
+                PersistentPanes.shared.noteDaemonLost()
+                pane.surface.showPlaceholderMessage("Dealer couldn't reconnect to this pane's program: \(PersistentPanes.describe(error)).")
+            }
+        }
+    }
+
+    /// The placeholder shows what the daemon knows: its title and cwd at once, and its marks
+    /// (OSC 9;4 progress and OSC 7501 records) once the pane is in a window.
+    private func showPlaceholder(_ pane: Pane) {
+        guard let info else { return }
+        if !info.pwd.isEmpty { pane.surface.pwd = info.pwd }
+        if !info.title.isEmpty {
+            pane.shellTitle = Pane.terminalTitle(info.title)
+            pane.titleSaysClaudeWorking = Pane.claudeWorkingPrefixes.contains { info.title.hasPrefix($0) }
+        }
+        DispatchQueue.main.async { [weak pane] in
+            guard let pane else { return }
+            Self.applyMarks(info, to: pane)
+            // Journal entries, bells or notifications from while Dealer was closed (#116) come
+            // with the attach, so a pane that has some attaches now, still hidden, for its marks.
+            if (info.pending ?? 0) > 0, pane.surface.isPlaceholder { _ = pane.surface.liveSurface }
+        }
+    }
+
+    /// The daemon's progress and program-status records as the pane's own (the same paths as the
+    /// ghostty actions take), so its tab, sidebar row and attention show them while it's hidden.
+    static func applyMarks(_ info: DaemonPaneInfo, to pane: Pane) {
+        let records = info.programStatus.compactMap(Self.report)
+        for r in records {
+            _ = pane.programStatus.apply(r)
+            if r.state == .working || r.state == .blocked { pane.programReporter = info.process.foregroundPID }
+        }
+        if !records.isEmpty { ProgramStatus.update(pane, event: "daemon:restore") }
+        if let p = info.progress, !pane.programStatus.inUse {
+            let active = p.state != "remove" && p.state != "error"
+            let percent = p.state == "set" ? p.percent.map { min(max($0, 0), 100) } : nil
+            if ProgressSource.note(pane, active: active, percent: percent, foreground: info.process.foregroundPID) {
+                AppDelegate.shared.windowControllers.first { $0.locate(pane) != nil }?.refreshChrome()
+            }
+        }
+    }
+
+    /// One of the daemon's decoded OSC 7501 records as a report (the daemon's terminal parsed and
+    /// validated it; its empty strings are absent fields).
+    static func report(_ r: DaemonProgramStatus) -> ProgramStatus.Report? {
+        guard let state = ProgramStatus.State(rawValue: r.state), state != .clear else { return nil }
+        var rep = ProgramStatus.Report(state: state)
+        rep.id = r.id.isEmpty ? nil : r.id
+        rep.kind = state == .blocked ? ProgramStatus.Kind(rawValue: r.kind) : nil
+        rep.progress = state == .working || state == .blocked ? r.progress : nil
+        rep.app = r.app.isEmpty ? nil : r.app
+        rep.title = r.title.isEmpty ? nil : r.title
+        rep.msg = r.message.isEmpty ? nil : r.message
+        return rep
     }
 
     private func start() {
@@ -301,6 +416,11 @@ final class DaemonPaneSession {
 
     /// The pane was closed: kill its program (SIGHUP to its process group) or forget its exit record.
     func kill() {
+        if state == .deferred {
+            state = .finished
+            PersistentPanes.shared.killDetached(id, daemon: daemon)
+            return
+        }
         guard state == .attached else { return }
         state = .finished
         if let s = slot.drop() {
@@ -313,6 +433,7 @@ final class DaemonPaneSession {
 
     /// Quit, or the self-test's in-process relaunch: the program keeps running in the daemon.
     func detach() {
+        if state == .deferred { state = .finished; return }  // never attached: nothing to tell the daemon
         guard state == .attached else { return }
         state = .finished
         slot.drop()?.detach()
@@ -320,7 +441,7 @@ final class DaemonPaneSession {
     }
 
     var snapshot: DaemonPaneSnapshot? {
-        state == .attached || state == .elsewhere
+        state == .attached || state == .elsewhere || state == .deferred
             ? DaemonPaneSnapshot(id: UInt64(id), waitAfterCommand: waitAfterCommand ? true : nil,
                                  generation: daemon.generation.token) : nil
     }
@@ -397,7 +518,10 @@ final class PersistentPanes {
                     executable: executable, paths: paths, client: "Dealer", exitWithClient: SelfTest.enabled,
                     extraArguments: spawnArguments,
                     logPath: SelfTest.enabled ? paths.directory + ".log" : nil, timeout: 5, versions: versions, spawned: &pid)
-                if pid != 0 { spawnedPID = pid }
+                if pid != 0 {
+                    spawnedPID = pid
+                    if !SelfTest.enabled { reapWhenDone(pid) }
+                }
             } else {
                 c = try DaemonConnection(socket: paths.socket, client: "Dealer", timeout: 5, versions: versions)
             }
@@ -413,6 +537,24 @@ final class PersistentPanes {
             if spawn { fail("dealer-daemon couldn't be started or reached (\(Self.describe(error)))") }
             return nil
         }
+    }
+
+    /// The daemon we started is our child: when it exits while we run (idle, `dealer daemon stop`)
+    /// it's reaped, not left a zombie until we quit. (Self-test daemons: `stopForTest` reaps.)
+    private var reaper: DispatchSourceProcess?
+    private func reapWhenDone(_ pid: pid_t) {
+        let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        src.setEventHandler { [weak self] in
+            var st: Int32 = 0
+            waitpid(pid, &st, WNOHANG)
+            self?.reaper?.cancel()
+            self?.reaper = nil
+        }
+        reaper = src
+        src.resume()
+        // It may have exited before the source was armed.
+        var st: Int32 = 0
+        if waitpid(pid, &st, WNOHANG) == pid { src.cancel(); reaper = nil }
     }
 
     /// A new connection attached to `id` at `size` in `daemon` (the app's own by default): the
@@ -438,7 +580,7 @@ final class PersistentPanes {
         control = nil
     }
 
-    private static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error) -> String {
         switch error {
         case DaemonProtocolError.system(let what, let code): return "\(what): \(String(cString: strerror(code)))"
         default: return "\(error)"
@@ -566,27 +708,52 @@ final class PersistentPanes {
 
     /// A session pane to reattach, or nil to start a fresh shell instead (gone, exited, or open
     /// somewhere else). An exit record is forgotten here: the fresh shell replaces it.
+    /// The session is deferred (#117, lazy attach): nothing is attached or decoded until the pane
+    /// is first shown, so the panes the restored windows show attach in their first layout, and
+    /// hidden ones (other workspaces, background tabs, Recovered) stay placeholders.
     func restore(_ record: DaemonPaneSnapshot) -> DaemonPaneSession? {
         claimed.insert(record.id)
         guard let (info, daemon) = known[record.id], let c = restoreConnection(daemon) else { return nil }
         if info.attached { return nil }  // another Dealer has it: don't fight over it
-        do {
-            let a = try attachConnection(id: Int(record.id), size: info.size, daemon: daemon)
-            let s = DaemonPaneSession(id: Int(record.id), waitAfterCommand: record.waitAfterCommand ?? false, attachment: a,
-                                      daemon: daemon)
-            Pane.reserveIDs(through: s.id)
-            sessions[s.id] = s
-            return s
-        } catch {
-            if let e = error as? DaemonError, e.code == "exited" {
-                // Its program ended while Dealer was closed (#116): a fresh shell takes its place.
-                NotificationLog.decision(pane: nil, event: "away:exited", outcome: "ignored",
-                                         reason: "pane \(record.id)'s program exited with status \(e.exit?.exitCode ?? 0) while Dealer was closed; it restarts as a fresh shell")
-                try? c.kill(record.id)
-            }
+        let wait = record.waitAfterCommand ?? false
+        // Without wait-after-command the daemon keeps only an exit record (attach would refuse).
+        if let exit = info.exit, !wait {
+            // Its program ended while Dealer was closed (#116): a fresh shell takes its place.
+            NotificationLog.decision(pane: nil, event: "away:exited", outcome: "ignored",
+                                     reason: "pane \(record.id)'s program exited with status \(exit.exitCode) while Dealer was closed; it restarts as a fresh shell")
+            try? c.kill(record.id)
             return nil
         }
+        let s = DaemonPaneSession(id: Int(record.id), waitAfterCommand: wait, deferred: info, daemon: daemon)
+        Pane.reserveIDs(through: s.id)
+        sessions[s.id] = s
+        return s
     }
+
+    /// A daemon's panes by id, at most 0.5 s old (placeholders' busy checks run in loops), or nil
+    /// when it can't be reached. An older generation's daemon (#118) gets a short connection.
+    func cachedList(_ daemon: DaemonEndpoint) -> [UInt64: DaemonPaneInfo]? {
+        let key = daemon.generation.token
+        if let c = listCache[key], Date().timeIntervalSince(c.at) < 0.5 { return c.panes }
+        let all: [DaemonPaneInfo]?
+        if daemon.generation == generation {
+            all = try? connection(spawn: false)?.list()
+        } else if let c = others[daemon.generation] {
+            all = try? c.list()
+        } else {
+            let c = try? DaemonConnection(socket: paths.with(daemon.generation).socket, client: "Dealer", timeout: 3, versions: versions)
+            defer { c?.close() }
+            all = try? c?.list()
+        }
+        guard let all else { return nil }
+        let panes = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        listCache[key] = (Date(), panes)
+        return panes
+    }
+    private var listCache: [String: (at: Date, panes: [UInt64: DaemonPaneInfo])] = [:]
+
+    /// Self-test and diagnostics: sessions still waiting to be shown.
+    var deferredCount: Int { sessions.values.filter { $0.state == .deferred }.count }
 
     /// After the windows are restored: the daemons' panes that no window named, attached (not
     /// open elsewhere), and still showing something. #116 may want the bare exit records too.
@@ -749,7 +916,8 @@ final class PersistentPanes {
             MainActor.assumeIsolated {
                 guard let self, !self.sessions.isEmpty else { return }
                 let t = Self.theme()
-                self.sessions.values.forEach { $0.slot.setTheme(t) }
+                // A deferred pane gets the theme with its attach.
+                self.sessions.values.filter { $0.state != .deferred }.forEach { $0.slot.setTheme(t) }
             }
         }
     }

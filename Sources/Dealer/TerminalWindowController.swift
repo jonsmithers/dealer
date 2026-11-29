@@ -229,7 +229,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             ? PersistentPanes.shared.newPane(workingDirectory: workingDirectory ?? Demo.workingDirectory, command: command, input: input)
             : nil)
         let pane = Pane(workingDirectory: workingDirectory, command: command, input: input, remote: remote ?? daemon?.io,
-                        id: daemon?.id)
+                        id: daemon?.id, deferred: daemon?.state == .deferred)
         daemon?.bind(pane)
         pane.surface.onTitle = { [weak self, weak pane] title in
             guard let self, let pane else { return }

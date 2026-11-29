@@ -1,4 +1,5 @@
 import AppKit
+import DealerDaemonProtocol
 import GhosttyKit
 
 /// An NSView hosting one libghostty surface. Handles keyboard (including IME),
@@ -33,12 +34,21 @@ final class SurfaceView: NSView, NSTextInputClient {
     /// With `remote` (#113) the surface has no pty: its program runs elsewhere and talks to it
     /// through `remote`, which this view keeps until it frees the surface. Then `command`, `env`,
     /// the directory and `input` are the plan's business (`LaunchPlan`), not the surface's.
+    /// `deferred` (#117, lazy attach): a daemon pane not yet shown. No surface is made: the view is
+    /// a placeholder until the layout first shows it (`setVisible(true)` → `onFirstShow`), and the
+    /// pane's session then hands it a `RemoteSurfaceIO` (`attachDeferred`).
     init(workingDirectory: String?, env: [String: String] = [:], command: String? = nil, input: String? = nil,
-         remote: RemoteSurfaceIO? = nil) {
-        self.remote = remote
+         remote: RemoteSurfaceIO? = nil, deferred: Bool = false) {
+        self.remote = deferred ? nil : remote
+        isPlaceholder = deferred
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         registerForDraggedTypes(Array(Self.dropTypes))  // #51, SurfaceView+Drop.swift
         pwd = workingDirectory
+        if deferred {
+            LiveObjects.add(.surfaceView)
+            updateTrackingAreas()
+            return
+        }
 
         surface = makeSurface(workingDirectory: workingDirectory, env: env, command: command,
                               input: remote == nil ? input : nil)
@@ -82,10 +92,91 @@ final class SurfaceView: NSView, NSTextInputClient {
             ghostty_surface_free(old)
             LiveObjects.remove(.ghosttySurface)
         }
-        remote = io
         surfaceGeneration += 1
+        installRemote(io)
+        return true
+    }
+
+    // MARK: Lazy attach (#117)
+
+    /// A daemon pane that hasn't been shown yet: no surface, no stream. Busy checks, the
+    /// foreground process and the tty come from the daemon's metadata (`pane.daemon.info`) until
+    /// `attachDeferred`.
+    private(set) var isPlaceholder: Bool
+    /// The layout showed the placeholder for the first time: the pane's session attaches it.
+    /// Called once, synchronously, from `setVisible(true)`, after the layout sized the view.
+    var onFirstShow: (() -> Void)?
+    /// Shown in a placeholder whose attach failed (the program ended, the daemon is gone).
+    private var placeholderLabel: NSTextField?
+
+    /// The placeholder's surface, from `io` (its snapshot): the view becomes an ordinary remote pane.
+    func attachDeferred(_ io: RemoteSurfaceIO) {
+        guard isPlaceholder else { return }
+        isPlaceholder = false
+        placeholderLabel?.removeFromSuperview()
+        placeholderLabel = nil
+        installRemote(io)
+    }
+
+    /// A placeholder that will never attach says why, dimmed, in its middle. It stays surface-less.
+    func showPlaceholderMessage(_ text: String) {
+        let label = placeholderLabel ?? NSTextField(wrappingLabelWithString: "")
+        label.stringValue = text
+        label.alignment = .center
+        label.font = Theme.Fonts.paneBar
+        label.textColor = Theme.text.withAlphaComponent(0.6)
+        if label.superview !== self { addSubview(label) }
+        placeholderLabel = label
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        if let l = placeholderLabel {
+            let w = max(bounds.width - 40, 0)
+            let h = l.sizeThatFits(NSSize(width: w, height: .greatestFiniteMagnitude)).height
+            l.frame = CGRect(x: 20, y: (bounds.height - h) / 2, width: w, height: h)
+        }
+    }
+
+    /// The terminal, attaching a placeholder first: for callers that need the terminal itself
+    /// (`dealer send-text`, `read`, a job), which work on a hidden pane as before.
+    var liveSurface: ghostty_surface_t? {
+        if isPlaceholder, let wake = onFirstShow { onFirstShow = nil; wake() }
+        return surface
+    }
+
+    /// The pane's foreground process group: libghostty's (the pty's, or the daemon's pushed one),
+    /// or for a placeholder the daemon's metadata. 0 when unknown.
+    var foregroundPID: Int32 {
+        if let surface { return Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(surface)) }
+        return isPlaceholder ? pane?.daemon?.info?.process.foregroundPID ?? 0 : 0
+    }
+
+    /// The pane's tty (`/dev/ttysNNN`), from libghostty or a placeholder's metadata.
+    var ttyName: String? {
+        if let surface {
+            let str = ghostty_surface_tty_name(surface)
+            defer { ghostty_string_free(str) }
+            guard let ptr = str.ptr, str.len > 0 else { return nil }
+            return String(decoding: UnsafeRawBufferPointer(start: ptr, count: Int(str.len)), as: UTF8.self)
+        }
+        guard isPlaceholder, let t = pane?.daemon?.info?.process.tty, !t.isEmpty else { return nil }
+        return t
+    }
+
+    /// A placeholder's grid, as the daemon has it (the pty's size).
+    var placeholderGrid: (columns: Int, rows: Int)? {
+        guard isPlaceholder, let s = pane?.daemon?.info?.size else { return nil }
+        return (Int(s.cols), Int(s.rows))
+    }
+
+    /// The new remote surface in this view: this view's size, scale, focus, visibility and color
+    /// scheme. Shared by a resync and lazy attach.
+    private func installRemote(_ io: RemoteSurfaceIO) {
+        remote = io
         surface = makeSurface(workingDirectory: pwd, env: [:], command: nil, input: nil)
-        guard let surface else { return true }
+        guard let surface else { return }
         LiveObjects.add(.ghosttySurface)
         ghostty_surface_set_color_scheme(surface, GhosttyRuntime.shared.colorScheme)
         sentOcclusion = nil
@@ -94,7 +185,6 @@ final class SurfaceView: NSView, NSTextInputClient {
         updateScale()
         pushSize()
         if hasFocus { ghostty_surface_set_focus(surface, true) }
-        return true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -156,6 +246,9 @@ final class SurfaceView: NSView, NSTextInputClient {
     }
 
     var needsConfirmQuit: Bool {
+        // A placeholder (#117) asks what ghostty would: busy unless the program exited or the
+        // shell is at its prompt (OSC 133), as the daemon's terminal last saw it.
+        if surface == nil, isPlaceholder, let info = pane?.daemon?.currentInfo { return info.exit == nil && !info.atPrompt }
         guard let surface else { return false }
         return ghostty_surface_needs_confirm_quit(surface)
     }
@@ -179,6 +272,10 @@ final class SurfaceView: NSView, NSTextInputClient {
 
     func setVisible(_ visible: Bool) {
         layoutVisible = visible
+        if visible, isPlaceholder, let wake = onFirstShow {
+            onFirstShow = nil
+            wake()  // lazy attach (#117): makes the surface, then syncOcclusion below shows it
+        }
         syncOcclusion()
     }
 
@@ -694,7 +791,7 @@ extension SurfaceView {
     /// shows now, the alternate screen for a full-screen app, whatever the user has scrolled to),
     /// or with `scrollback` everything from the top of the scrollback. Nil without a surface.
     func readText(scrollback: Bool) -> String? {
-        guard let surface else { return nil }
+        guard let surface = liveSurface else { return nil }
         let tag = scrollback ? GHOSTTY_POINT_SCREEN : GHOSTTY_POINT_ACTIVE
         var text = ghostty_text_s()
         let sel = ghostty_selection_s(

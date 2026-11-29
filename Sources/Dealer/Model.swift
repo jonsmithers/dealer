@@ -243,9 +243,10 @@ final class Pane {
     }
 
     /// `remote` (#113): the pane's program runs elsewhere (see `RemoteSurfaceIO`). `id`: a daemon
-    /// pane's id (#115); nil numbers the pane locally.
+    /// pane's id (#115); nil numbers the pane locally. `deferred` (#117): a daemon pane restored
+    /// out of view, a placeholder until first shown (`SurfaceView.isPlaceholder`).
     init(workingDirectory: String?, command: String? = nil, input: String? = nil, remote: RemoteSurfaceIO? = nil,
-         id: Int? = nil) {
+         id: Int? = nil, deferred: Bool = false) {
         if let id {
             self.id = id
             Pane.reserveIDs(through: id)
@@ -254,7 +255,7 @@ final class Pane {
             Pane.nextID += 1
         }
         surface = SurfaceView(workingDirectory: workingDirectory ?? Demo.workingDirectory, env: Pane.childEnvironment(self.id),
-                              command: command, input: input, remote: remote)
+                              command: command, input: input, remote: remote, deferred: deferred)
         view = PaneView()
         surface.pane = self
         view.pane = self

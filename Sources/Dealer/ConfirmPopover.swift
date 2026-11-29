@@ -217,8 +217,7 @@ extension TerminalWindowController {
 
     /// The pane's foreground program, quoted ("“vim”"), or "Claude Code"; nil at a bare shell.
     private static func runningProgram(_ p: Pane) -> String? {
-        guard let s = p.surface.surface else { return nil }
-        let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
+        let fg = p.surface.foregroundPID
         // A shell that is still starting counts as busy too; it isn't what's "still running".
         guard fg > 0, !ControlHandler.atShellPrompt(p) else { return nil }
         // A native Claude's process name is its version, so ask ProgressSource (#81).

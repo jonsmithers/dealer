@@ -270,14 +270,20 @@ enum ControlHandler {
 
     static func describe(_ p: Pane, ws: Workspace, byTTY: [dev_t: [ProcessTree.Proc]], focused: Pane?) -> [String: Any] {
         var d = describeModel(p, ws: ws, focused: focused)
-        guard let s = p.surface.surface else { return d }
-        let size = ghostty_surface_size(s)
-        d["columns"] = Int(size.columns)
-        d["rows"] = Int(size.rows)
-        let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
-        let ttyStr = ghostty_surface_tty_name(s)
-        let tty = ttyStr.ptr.map { String(decoding: UnsafeRawBufferPointer(start: $0, count: Int(ttyStr.len)), as: UTF8.self) }
-        ghostty_string_free(ttyStr)
+        if let s = p.surface.surface {
+            let size = ghostty_surface_size(s)
+            d["columns"] = Int(size.columns)
+            d["rows"] = Int(size.rows)
+        } else if let g = p.surface.placeholderGrid {
+            // Lazy attach (#117): not shown yet, so no terminal here; the daemon's metadata answers.
+            d["columns"] = g.columns
+            d["rows"] = g.rows
+            d["placeholder"] = true
+        } else {
+            return d
+        }
+        let fg = p.surface.foregroundPID
+        let tty = p.surface.ttyName
         d["tty"] = tty ?? NSNull()
         let cwd = p.pwd ?? (fg > 0 ? ProcessTree.cwd(of: fg) : nil)
         d["cwd"] = cwd ?? NSNull()
@@ -391,8 +397,7 @@ enum ControlHandler {
     }
 
     static func currentDirectory(of p: Pane) -> String? {
-        guard let s = p.surface.surface else { return nil }
-        let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
+        let fg = p.surface.foregroundPID
         return fg > 0 ? ProcessTree.cwd(of: fg) : nil
     }
 
@@ -464,7 +469,7 @@ enum ControlHandler {
     /// Text is written as if typed (not as a paste) unless `paste` is set.
     static func sendText(_ args: [String: Any], _ ctx: Context) throws -> [String: Any] {
         let loc = try resolve(args["target"], ctx)
-        guard let pane = loc.focusPane, let surface = pane.surface.surface else { throw Failure(message: "no pane to send to") }
+        guard let pane = loc.focusPane, let surface = pane.surface.liveSurface else { throw Failure(message: "no pane to send to") }
         if args["if_idle"] as? Bool == true, !atShellPrompt(pane) {
             throw Failure(message: "pane \(pane.id) is running \(foregroundName(pane) ?? "something"), not at its shell prompt")
         }
@@ -492,9 +497,8 @@ enum ControlHandler {
     /// rather than a program it runs. The shell is the login shell (`-zsh`) that `login` started on
     /// the pane's tty; a `--command` pane has none, since its command replaced it.
     static func atShellPrompt(_ p: Pane) -> Bool {
-        guard let s = p.surface.surface else { return false }
-        let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
-        guard fg > 0, let tty = ttyDevice(s) else { return false }
+        let fg = p.surface.foregroundPID
+        guard fg > 0, let tty = p.surface.ttyName.flatMap(ProcessTree.device(ofTTY:)) else { return false }
         let onTTY = ProcessTree.all().filter { $0.tdev == tty }
         guard let login = onTTY.first(where: { $0.name == "login" }),
               let shell = onTTY.first(where: { $0.ppid == login.pid }),
@@ -502,16 +506,8 @@ enum ControlHandler {
         return shell.pgid == shell.tpgid && (fg == shell.pid || fg == shell.pgid)
     }
 
-    static func ttyDevice(_ s: ghostty_surface_t) -> dev_t? {
-        let str = ghostty_surface_tty_name(s)
-        defer { ghostty_string_free(str) }
-        guard let ptr = str.ptr else { return nil }
-        return ProcessTree.device(ofTTY: String(decoding: UnsafeRawBufferPointer(start: ptr, count: Int(str.len)), as: UTF8.self))
-    }
-
     static func foregroundName(_ p: Pane) -> String? {
-        guard let s = p.surface.surface else { return nil }
-        let fg = Int32(truncatingIfNeeded: ghostty_surface_foreground_pid(s))
+        let fg = p.surface.foregroundPID
         return fg > 0 ? ProcessTree.arguments(of: fg)?.first.map { ($0 as NSString).lastPathComponent } : nil
     }
 
