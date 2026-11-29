@@ -13,6 +13,18 @@ import AppKit
 /// exits on its own: on success Dealer closes the pane itself (see `done`), and otherwise, or if
 /// Dealer can't be reached, the pane stays at a prompt. The leading space keeps the line out of
 /// history with HIST_IGNORE_SPACE.
+/// A `dealer run` job in session.json (`PaneSnapshot.job`, daemon panes only, #116).
+struct JobSnapshot: Codable, Equatable {
+    var command: String
+    var notify: Bool
+    var closeOnSuccess: Bool
+    var cwd: String?
+    /// Set once it reported; a later `job-done` is ignored.
+    var status: Int?
+    /// The pane's RUN/DONE/FAILED title.
+    var title: String?
+}
+
 enum ControlJobs {
     struct Job {
         let command: String
@@ -197,7 +209,8 @@ enum ControlJobs {
                                          reason: "--quiet: no mark, no notification", title: title, subtitle: workspace)
             }
             if job.closeOnSuccess {
-                closeAfterLinger(pane, seconds: Settings.jobLinger)
+                // `late`: it finished while Dealer was closed (#116, `AwayReplay`), so it's past its linger.
+                closeAfterLinger(pane, seconds: args["late"] as? Bool == true ? 0 : Settings.jobLinger)
                 return ["close": true, "status": status]
             }
         } else {
@@ -224,6 +237,24 @@ enum ControlJobs {
         let timer = Timer(timeInterval: seconds, repeats: false) { _ in close() }
         RunLoop.main.add(timer, forMode: .default)
     }
+
+    // MARK: - Across relaunches (#116)
+
+    /// A job pane that keeps running in dealer-daemon outlives the app, so session.json keeps its job
+    /// (`PaneSnapshot.job`): a `job-done` after the relaunch, or from while Dealer was closed
+    /// (`AwayReplay`), then finds it.
+    static func snapshot(for pane: Pane) -> JobSnapshot? {
+        jobs[pane.id].map { JobSnapshot(command: $0.command, notify: $0.notify, closeOnSuccess: $0.closeOnSuccess,
+                                        cwd: $0.cwd, status: $0.status, title: pane.customTitle) }
+    }
+
+    static func restore(_ s: JobSnapshot, for pane: Pane) {
+        jobs[pane.id] = Job(command: s.command, notify: s.notify, closeOnSuccess: s.closeOnSuccess, cwd: s.cwd, status: s.status)
+        if let t = s.title { pane.customTitle = t }
+    }
+
+    /// Self-test: what a relaunch loses (the in-process "relaunch" keeps this process's jobs).
+    static func forgetForTest(_ id: Int) { jobs[id] = nil }
 
     /// Outcome titles go on the job's pane only, never on its tab.
     private static func retitle(_ pane: Pane, job: Job, _ title: String, _ wc: TerminalWindowController) {

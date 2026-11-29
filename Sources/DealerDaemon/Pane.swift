@@ -29,6 +29,14 @@ final class Pane {
     private(set) var programStatus: [DaemonProgramStatus] = []
     private(set) var process: DaemonProcessInfo
 
+    // While no app is attached (#116), in memory only: the CLI's journal (hook calls and job
+    // outcomes the app couldn't take), and the bells and desktop notifications the program sent.
+    // Handed to the next attach (`takeAway`), which replays them.
+    private var journal: [DaemonJournalEntry] = []
+    private var awayBells = 0
+    private var awayNotifications: [DaemonNotification] = []
+    static let maxAwayNotifications = 32
+
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     /// Bytes for the program (client input and the terminal's own replies), in order.
@@ -144,6 +152,8 @@ final class Pane {
         t.setCallback(GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, unsafeBitCast(Pane.programStatusCallback, to: UnsafeRawPointer.self))
         t.setCallback(GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, unsafeBitCast(Pane.semanticPromptCallback, to: UnsafeRawPointer.self))
         t.setCallback(GHOSTTY_TERMINAL_OPT_RESET, unsafeBitCast(Pane.resetCallback, to: UnsafeRawPointer.self))
+        t.setCallback(GHOSTTY_TERMINAL_OPT_BELL, unsafeBitCast(Pane.bellCallback, to: UnsafeRawPointer.self))
+        t.setCallback(GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION, unsafeBitCast(Pane.desktopNotificationCallback, to: UnsafeRawPointer.self))
         resizeTerminal(config.size)
     }
 
@@ -257,6 +267,22 @@ final class Pane {
     private static let semanticPromptCallback: GhosttyTerminalSemanticPromptFn = { _, ud, e in
         guard let p = pane(ud), let e, e.pointee.kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START else { return }
         p.dropRunningStatus()
+    }
+    /// An attached app's surface parses the same BEL and OSC 9/777 itself; only what nobody saw is kept (#116).
+    private static let bellCallback: GhosttyTerminalBellFn = { _, ud in
+        guard let p = pane(ud), p.attached == nil else { return }
+        p.awayBells += 1
+    }
+    private static let desktopNotificationCallback: GhosttyTerminalDesktopNotificationFn = { _, ud, n in
+        guard let p = pane(ud), p.attached == nil, let n else { return }
+        // A sized struct: read only what this libghostty-vt filled in.
+        guard n.pointee.size >= MemoryLayout<GhosttyTerminalDesktopNotification>.size else { return }
+        let title = vtString(n.pointee.title), body = vtString(n.pointee.body)
+        p.awayNotifications.append(DaemonNotification(title: String(title.prefix(256)), body: String(body.prefix(1024)),
+                                                      atMs: UInt64(Date().timeIntervalSince1970 * 1000)))
+        if p.awayNotifications.count > maxAwayNotifications {
+            p.awayNotifications.removeFirst(p.awayNotifications.count - maxAwayNotifications)
+        }
     }
     private static let resetCallback: GhosttyTerminalResetFn = { _, ud in
         guard let p = pane(ud) else { return }
@@ -512,7 +538,29 @@ final class Pane {
                        process: process, progress: progress, programStatus: programStatus,
                        atPrompt: terminal?.bool(GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT) ?? false,
                        attached: attached != nil, exit: exit,
-                       startedAtMs: UInt64(startedAt.timeIntervalSince1970 * 1000))
+                       startedAtMs: UInt64(startedAt.timeIntervalSince1970 * 1000),
+                       pending: journal.count + awayBells + awayNotifications.count)
+    }
+
+    // MARK: - While away (#116)
+
+    /// Keeps a CLI call for the next attach (the caller validated it).
+    func keep(_ entry: DaemonJournalEntry) {
+        var e = entry
+        e.atMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        journal.append(e)
+        if journal.count > DaemonJournalEntry.maxPerPane { journal.removeFirst(journal.count - DaemonJournalEntry.maxPerPane) }
+    }
+
+    /// For an attach: what the app should replay, handed over once, plus the current progress and
+    /// program status (a new surface doesn't get them from the snapshot). nil when there's nothing.
+    func takeAway() -> DaemonAwayReport? {
+        let r = DaemonAwayReport(journal: journal, bells: awayBells, notifications: awayNotifications,
+                                 progress: progress, programStatus: programStatus)
+        journal = []
+        awayBells = 0
+        awayNotifications = []
+        return r.isEmpty ? nil : r
     }
 
     // MARK: - Exit

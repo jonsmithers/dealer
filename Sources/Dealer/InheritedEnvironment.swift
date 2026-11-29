@@ -22,6 +22,10 @@ enum InheritedEnvironment {
         for key in ProcessInfo.processInfo.environment.keys where key.hasPrefix("CMUX_") {
             unsetenv(key)
         }
+        // A persistent pane's daemon socket (#116), set only in daemon panes' own plans. A Dealer
+        // started from one must not hand it to its panes: their CLI fallback would journal into
+        // the outer daemon, under a pane id that isn't theirs.
+        unsetenv("DEALER_DAEMON_SOCKET")
         // cmux's per-surface shim directories on PATH.
         if let path = ProcessInfo.processInfo.environment["PATH"] {
             let kept = path.split(separator: ":", omittingEmptySubsequences: false).filter { !isForeignShimDirectory($0) }

@@ -70,6 +70,8 @@ enum CLI {
                                                  `leaks` (slow, pauses Dealer)
 
     Environment: DEALER_SOCKET (socket path), DEALER_PANE_ID (default target).
+    While Dealer is closed, notify, agent-session and job-done from a pane that keeps running
+    ([sessions] keep_panes_running) are kept by dealer-daemon and shown when Dealer reopens.
     """
 
     struct Usage: Error { let message: String }
@@ -114,6 +116,9 @@ enum CLI {
                     }
                 }
             } catch {
+                // Dealer isn't answering: the hook and job calls go to the pane's daemon, which
+                // keeps them for the app's next attach (#116). Everything else fails here.
+                if output.socket == nil, let status = CLIFallback.send(cmd, reqArgs, env: env) { return status }
                 FileHandle.standardError.write(Data("dealer: \(error)\n".utf8))
                 return 3
             }

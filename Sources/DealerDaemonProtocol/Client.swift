@@ -97,6 +97,13 @@ public final class DaemonConnection {
         try call(DaemonRequest(id: 0, op: .text, pane: pane)).text ?? ""
     }
 
+    /// Keeps one CLI call for the pane's next attach (#116; the CLI's fallback while the app isn't
+    /// answering). Throws `DaemonError` "bad_request" for anything `DaemonJournalEntry.refusal`
+    /// names, and "no_such_pane" when the daemon has no live pane `pane`.
+    public func journal(_ pane: DaemonPaneID, _ entry: DaemonJournalEntry) throws {
+        _ = try call(DaemonRequest(id: 0, op: .journal, pane: pane, entry: entry))
+    }
+
     /// Attaches this connection to `pane` at `size` (the daemon resizes the pty and its terminal
     /// first, so the snapshot is at the pane's grid, #109). Returns the whole snapshot; call
     /// `start` on the result to receive the output and events that follow it. Throws
@@ -124,7 +131,7 @@ public final class DaemonConnection {
         }
         guard snapshot.count == total else { throw DaemonProtocolError.malformed("snapshot is \(snapshot.count) bytes, expected \(total)") }
         let a = DaemonAttachment(fd: fd, decoder: decoder, nonce: nonce, pane: pane,
-                                 snapshot: snapshot, size: reply.size ?? size, format: got)
+                                 snapshot: snapshot, size: reply.size ?? size, format: got, away: reply.away)
         fd = -1
         return a
     }
@@ -174,14 +181,17 @@ public final class DaemonAttachment {
     /// The grid the snapshot was taken at.
     public let size: DaemonGridSize
     public let format: DaemonAttachFormat
+    /// What happened while no app was attached (#116). The daemon hands it over once.
+    public let away: DaemonAwayReport?
     let fd: Int32
     let decoder: DaemonFrameDecoder
     let nonce: UInt64
     private var started = false
 
     init(fd: Int32, decoder: DaemonFrameDecoder, nonce: UInt64, pane: DaemonPaneID, snapshot: Data, size: DaemonGridSize,
-         format: DaemonAttachFormat = .snapshot) {
+         format: DaemonAttachFormat = .snapshot, away: DaemonAwayReport? = nil) {
         self.format = format
+        self.away = away
         self.fd = fd
         self.decoder = decoder
         self.nonce = nonce
@@ -245,6 +255,11 @@ public struct DaemonPaneStreamHandler {
 /// A pane's live stream. Every method is non-blocking and safe from any thread (#108's
 /// `write_cb`/`resize_cb` run on Ghostty's termio thread and must never block): writes are
 /// buffered and go out in call order, so input and resizes stay ordered.
+///
+/// A queued write keeps the stream alive until it's out (#116): the pending flush holds it
+/// strongly, so `kill()` or `detach()` (or input) followed by dropping the last reference still
+/// reaches the daemon before the socket closes. (It used to hold it weakly: the socket closed
+/// unsent, and the daemon took the close for a detach, so a closed pane lived on, #115.)
 public final class DaemonPaneStream: @unchecked Sendable {
     public let pane: DaemonPaneID
     private let fd: Int32
@@ -345,7 +360,7 @@ public final class DaemonPaneStream: @unchecked Sendable {
         let arm = !writeArmed
         writeArmed = true
         lock.unlock()
-        if arm { io.async { [weak self] in self?.flush() } }
+        if arm { io.async { self.flush() } }  // strong: see the type's comment
     }
 
     private func finishAfterFlush() {
@@ -354,12 +369,14 @@ public final class DaemonPaneStream: @unchecked Sendable {
         let arm = !writeArmed
         writeArmed = true
         lock.unlock()
-        if arm { io.async { [weak self] in self?.flush() } }
+        if arm { io.async { self.flush() } }  // strong: see the type's comment
     }
 
     /// On `io`. Writes what it can; waits for writability for the rest.
     private func flush() {
         lock.lock()
+        // After `finish` the socket is closed (or closing): its fd number may already be reused.
+        if finished { out.removeAll(); writeArmed = false; lock.unlock(); return }
         while !out.isEmpty {
             let n = out.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
             if n > 0 { out.removeSubrange(out.startIndex..<(out.startIndex + n)); continue }
@@ -368,10 +385,11 @@ public final class DaemonPaneStream: @unchecked Sendable {
                 lock.unlock()
                 if writeSource == nil {
                     let w = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: io)
-                    w.setEventHandler { [weak self] in
-                        self?.writeSource?.cancel()
-                        self?.writeSource = nil
-                        self?.flush()
+                    // Strong too, until it fires or `finish` cancels it (which releases the handler).
+                    w.setEventHandler { [self] in
+                        writeSource?.cancel()
+                        writeSource = nil
+                        flush()
                     }
                     writeSource = w
                     w.resume()

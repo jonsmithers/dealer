@@ -117,6 +117,13 @@ Other relevant payload fields:
 | **done** | `dealer notify --state done` from the `Stop` hook. Automatic since #12 | blue outline, like waiting (#61; `[attention] done = "dot"` for a muted dot) | focusing the pane |
 | **unread** | OSC 9/99/777 desktop notifications (Claude's own OSC 777 included), the bell, successful commands that ran ≥ 10 s | muted dot (`[attention] unread = "outline"` to outline it) | focusing the pane |
 
+**While Dealer is closed** (#116, `[sessions] keep_panes_running`): Claude keeps running in the
+pane, and its hooks' `dealer notify` and `dealer agent-session` calls go to dealer-daemon, which
+keeps them until Dealer reopens and reattaches the pane. The marks appear then, and the session
+recorded meanwhile is the one a later restore resumes. Claude's own OSC 777 and its progress are
+noted by the daemon's terminal too. There are no macOS notifications while Dealer is closed, nor
+on reopening for what happened meanwhile. See docs/cli.md, "While Dealer is closed".
+
 Since #12 these hooks load automatically in every Dealer pane; see
 [Injecting the hooks automatically](#injecting-the-hooks-automatically-12). The README's
 "Claude Code hooks" section keeps a manual recipe for other launch paths.

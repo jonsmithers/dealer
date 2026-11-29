@@ -294,6 +294,11 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
             NotificationLog.decision(pane: pane, event: event, outcome: outcome, reason: why, title: shownTitle,
                                      subtitle: shownSubtitle, body: body)
         }
+        // Something that happened while Dealer was closed (#116): the mark shows it; a burst of
+        // banners for old events at launch would only be noise.
+        if AwayReplay.active {
+            return log("notification:suppressed", "it happened while Dealer was closed (replayed on attach): no macOS notification for old events")
+        }
         // While Dealer is in front the marks carry it: no desktop notification, whichever window
         // or pane (#71). A locked screen counts as away, so the banner reaches the lock screen.
         if Presence.inFront {

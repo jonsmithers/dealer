@@ -35,7 +35,7 @@ extension TerminalWindowController {
         }
         func type(_ p: Pane?, _ s: String) { p?.surface.perform("text:" + ControlHandler.escapeForBinding(s)) }
         func screen(_ p: Pane?) -> String { p?.surface.readText(scrollback: true) ?? "" }
-        func info(_ id: Int) -> DaemonPaneInfo? { (try? pp.controlForTest?.list())?.first { $0.id == UInt64(id) } }
+        func info(_ id: Int) -> DaemonPaneInfo? { (try? pp.daemonControl?.list())?.first { $0.id == UInt64(id) } }
         func fg(_ p: Pane?) -> Int32 {
             p?.surface.surface.map { Int32(truncatingIfNeeded: ghostty_surface_foreground_pid($0)) } ?? 0
         }
@@ -56,7 +56,7 @@ extension TerminalWindowController {
             guard let p = self.focusedPane else { return "no focused pane" }
             return all(Settings.keepPanesRunning ? "keep_panes_running should default to false" : nil,
                        p.daemon == nil && p.surface.remote == nil ? nil : "the new pane shouldn't be a daemon pane",
-                       pp.controlForTest == nil && pp.spawnedPID == nil ? nil : "no daemon should have been started",
+                       pp.daemonControl == nil && pp.spawnedPID == nil ? nil : "no daemon should have been started",
                        pp.savesOnChange ? "nothing to save on change without daemon panes" : nil)
         }) {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -146,7 +146,7 @@ extension TerminalWindowController {
             let daemonSaw = SelfTest.waitUntil("the daemon to run the command", timeout: 20) {
                 guard Date().timeIntervalSince(lastRead) > 0.3 else { return false }
                 lastRead = Date()
-                return (try? pp.controlForTest?.text(UInt64(p.id)))?.contains("persist-9-after") == true
+                return (try? pp.daemonControl?.text(UInt64(p.id)))?.contains("persist-9-after") == true
             }
             s.slot.current?.resumeReading()
             let resynced = SelfTest.waitUntil("the resync", timeout: 10) { s.resyncs == 1 }
@@ -224,7 +224,7 @@ extension TerminalWindowController {
                        SelfTest.waitUntil("its output", timeout: 10) { screen(p).contains("orphan-42") },
                        w.activeWorkspace !== ws ? nil : "the view should stay where it was")
         }) {
-            guard let w = win, let c = pp.controlForTest, let id = try? c.allocateIDs(1).first,
+            guard let w = win, let c = pp.daemonControl, let id = try? c.allocateIDs(1).first,
                   let plan = LaunchPlan.forPane(id: Int(id), workingDirectory: dir, command: nil, input: " echo orphan-$((7*6))\r") else { return }
             orphan = Int(id)
             _ = try? c.spawn(id: id, plan: plan.daemonPlan, terminal: PersistentPanes.terminalConfig(size: DaemonGridSize(cols: 80, rows: 24)))

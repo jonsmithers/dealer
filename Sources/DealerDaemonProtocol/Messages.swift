@@ -255,6 +255,9 @@ public struct DaemonTerminalConfig: Codable, Sendable, Equatable {
 public enum DaemonOp: String, Codable, Sendable {
     // Any connection that hasn't attached:
     case allocateIDs = "allocate_ids", spawn, list, kill, status, text, attach
+    /// The CLI's fallback while the app isn't answering (#116): keeps one hook call for the
+    /// pane's next attach. Only the commands `DaemonJournalEntry.commands` names.
+    case journal
     // An attached connection, about its own pane (sent with id 0: no reply):
     case resize, theme, view, detach
 }
@@ -273,10 +276,12 @@ public struct DaemonRequest: Codable, Sendable {
     public var view: DaemonViewState?
     /// attach: how to send the screen (#118); nil is `snapshot`.
     public var format: DaemonAttachFormat?
+    /// `journal`: the call to keep (#116).
+    public var entry: DaemonJournalEntry?
     public init(id: UInt32, op: DaemonOp, pane: DaemonPaneID? = nil, count: Int? = nil,
                 plan: DaemonLaunchPlan? = nil, terminal: DaemonTerminalConfig? = nil,
                 size: DaemonGridSize? = nil, theme: DaemonTheme? = nil, view: DaemonViewState? = nil,
-                format: DaemonAttachFormat? = nil) {
+                format: DaemonAttachFormat? = nil, entry: DaemonJournalEntry? = nil) {
         self.format = format
         self.id = id
         self.op = op
@@ -287,6 +292,7 @@ public struct DaemonRequest: Codable, Sendable {
         self.size = size
         self.theme = theme
         self.view = view
+        self.entry = entry
     }
 }
 
@@ -319,6 +325,8 @@ public struct DaemonReply: Codable, Sendable {
     /// attach: what the SNAPSHOT bytes are (#118). nil means GHOSTSNP, so a client that asked for
     /// VT from a daemon that ignored `format` can tell.
     public var format: DaemonAttachFormat?
+    /// attach: what happened while no app was attached (#116), handed over once; nil when nothing.
+    public var away: DaemonAwayReport?
     public init(id: UInt32) { self.id = id }
 }
 
@@ -397,9 +405,11 @@ public struct DaemonPaneInfo: Codable, Sendable {
     public var exit: DaemonExit?
     /// Wall-clock start, ms since 1970.
     public var startedAtMs: UInt64
+    /// Journal entries, bells and notifications waiting for the pane's next attach (#116).
+    public var pending: Int?
     public init(id: DaemonPaneID, pid: Int32, size: DaemonGridSize, title: String, pwd: String, process: DaemonProcessInfo,
                 progress: DaemonProgress?, programStatus: [DaemonProgramStatus], atPrompt: Bool, attached: Bool,
-                exit: DaemonExit?, startedAtMs: UInt64) {
+                exit: DaemonExit?, startedAtMs: UInt64, pending: Int? = nil) {
         self.id = id
         self.pid = pid
         self.size = size
@@ -412,6 +422,7 @@ public struct DaemonPaneInfo: Codable, Sendable {
         self.attached = attached
         self.exit = exit
         self.startedAtMs = startedAtMs
+        self.pending = pending
     }
 }
 
@@ -445,6 +456,96 @@ public struct DaemonStatus: Codable, Sendable {
         self.lastPaneID = lastPaneID
         self.peerPID = peerPID
         self.peerIdentifier = peerIdentifier
+    }
+}
+
+// MARK: - While the app is away (#116)
+
+/// One `dealer` call the CLI couldn't deliver to the app (its control socket wasn't answering),
+/// kept by the daemon for the pane's next attach, where the app replays it through the same
+/// controller methods as a live call. Only the calls Claude Code's hooks and `dealer run` jobs
+/// make: `notify`, `agent-session` (recording or ending one) and `job-done`. In daemon memory
+/// only, never on disk.
+public struct DaemonJournalEntry: Codable, Sendable, Equatable {
+    /// The only commands the daemon keeps. Everything else fails in the CLI as before.
+    public static let commands: Set<String> = ["notify", "agent-session", "job-done"]
+    public static let notifyStates: Set<String> = ["unread", "done", "waiting", "failed", "none"]
+    /// At most this many per pane; the oldest go first.
+    public static let maxPerPane = 256
+
+    public var command: String
+    /// When the daemon took it, ms since 1970 (set by the daemon).
+    public var atMs: UInt64?
+    // notify
+    public var state: String?
+    public var title: String?
+    public var body: String?
+    public var hold: Bool?
+    /// The hook's `--internal-log-source` label (`claude:stop`).
+    public var source: String?
+    // agent-session
+    public var agent: String?
+    public var session: String?
+    public var transcript: String?
+    public var end: Bool?
+    // job-done
+    public var status: Int?
+    /// Reserved (#122): whether something already posted a macOS notification for it.
+    public var notified: Bool?
+
+    public init(command: String) { self.command = command }
+
+    /// Why the daemon refuses it, or nil.
+    public func refusal() -> String? {
+        guard Self.commands.contains(command) else {
+            return "'\(command)' isn't kept while Dealer is closed (only \(Self.commands.sorted().joined(separator: ", ")))"
+        }
+        func long(_ v: String?, _ max: Int) -> Bool { (v?.utf8.count ?? 0) > max }
+        if long(title, 1024) || long(body, 4096) || long(source, 64) || long(agent, 32) || long(session, 256) || long(transcript, 4096) {
+            return "a field is too long"
+        }
+        switch command {
+        case "notify":
+            if let s = state, !Self.notifyStates.contains(s) { return "bad state '\(s)'" }
+        case "agent-session":
+            guard let a = agent, !a.isEmpty, let s = session, !s.isEmpty else { return "agent-session needs an agent and a session id" }
+        case "job-done":
+            guard status != nil else { return "job-done needs a status" }
+        default: break
+        }
+        return nil
+    }
+}
+
+/// An OSC 9 / OSC 777 desktop notification the program sent while no app was attached.
+public struct DaemonNotification: Codable, Sendable, Equatable {
+    public var title: String
+    public var body: String
+    public var atMs: UInt64
+    public init(title: String, body: String, atMs: UInt64) { self.title = title; self.body = body; self.atMs = atMs }
+}
+
+/// What the app should show for a pane it attaches to (#116), in the attach REPLY. The journal,
+/// bells and notifications are since the last attach and handed over once; `progress` and
+/// `programStatus` are the pane's current state (a new surface doesn't get them from the snapshot).
+public struct DaemonAwayReport: Codable, Sendable, Equatable {
+    public var journal: [DaemonJournalEntry]
+    /// BEL characters while detached.
+    public var bells: Int
+    /// At most 32, the latest.
+    public var notifications: [DaemonNotification]
+    public var progress: DaemonProgress?
+    public var programStatus: [DaemonProgramStatus]
+    public init(journal: [DaemonJournalEntry] = [], bells: Int = 0, notifications: [DaemonNotification] = [],
+                progress: DaemonProgress? = nil, programStatus: [DaemonProgramStatus] = []) {
+        self.journal = journal
+        self.bells = bells
+        self.notifications = notifications
+        self.progress = progress
+        self.programStatus = programStatus
+    }
+    public var isEmpty: Bool {
+        journal.isEmpty && bells == 0 && notifications.isEmpty && progress == nil && programStatus.isEmpty
     }
 }
 

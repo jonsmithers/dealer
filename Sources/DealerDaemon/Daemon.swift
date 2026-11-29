@@ -284,6 +284,14 @@ final class Daemon {
             guard let id = r.pane, let p = panes[id] else { return fail("no_such_pane", "no pane \(r.pane ?? 0)") }
             reply.text = p.text()
 
+        case .journal:
+            // The CLI's fallback while the app isn't answering (#116). Kept in memory for the
+            // pane's next attach; never logged (it may hold a notification's text).
+            guard let entry = r.entry else { return fail("bad_request", "journal needs an entry") }
+            if let why = entry.refusal() { return fail("bad_request", why) }
+            guard let id = r.pane, let p = panes[id] else { return fail("no_such_pane", "no pane \(r.pane ?? 0)") }
+            p.keep(entry)
+
         case .attach:
             guard let id = r.pane, let size = r.size else { return fail("bad_request", "attach needs a pane and a size") }
             if let e = tombstones[id] { return fail("exited", "pane \(id) exited", exit: e) }
@@ -334,6 +342,7 @@ final class Daemon {
         reply.pane = p.id
         reply.snapshotBytes = snap.count
         reply.size = p.config.size
+        reply.away = p.takeAway()
         c.reply(reply)
         var off = 0
         while off < snap.count {

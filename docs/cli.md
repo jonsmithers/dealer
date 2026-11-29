@@ -125,6 +125,8 @@ b_str() { dealer run --quiet -- "$@"; }   # same, without the "done" mark on suc
   *failed* (a red ring and outline, #29), so ⌘⇧U (Jump to Next Unread) goes straight to it, ahead
   of anything merely waiting.
 - If Dealer can't be reached when the job ends (it was restarted, say), the pane just stays open.
+  A job in a pane that keeps running while Dealer is closed (`[sessions] keep_panes_running`) is
+  the exception: its outcome is kept and shown when Dealer reopens (see "While Dealer is closed").
 
 Shells: zsh, bash and other POSIX shells. fish doesn't have `$?`; use
 `dealer create --no-focus` + `send-text` with your own tail there.
@@ -194,6 +196,32 @@ re-list). A subscriber that disconnects is dropped at the next scan.
 {"event":"pane-changed","seq":2,"pane":7,"changed":["title"],"location":{...},"describe":{...}}
 {"event":"attention","seq":3,"pane":7,"state":"done","source":"notify","title":"Finished","body":"ok"}
 ```
+
+## While Dealer is closed
+
+With `[sessions] keep_panes_running` (#115), a pane's programs keep running in dealer-daemon
+after you quit, and Claude Code's hooks and `dealer run` jobs still call `dealer`. When Dealer's
+socket isn't answering, three commands from such a pane go to the pane's daemon instead, which
+keeps them in memory (never on disk) until Dealer reattaches the pane (#116):
+
+| Command | Shown on reopening as |
+| --- | --- |
+| `notify` (no `-t`) | the mark, as if sent then (the hooks' *waiting*, *done*, *failed*) |
+| `agent-session AGENT ID …` / `--end` | the pane's session, for the next restore's resume |
+| `job-done STATUS` | a success closes the job pane at once (it's past `[jobs] linger`); a failure stays, marked *failed* and titled `FAILED (status)` |
+
+They exit 0 (`job-done`: with the job's status), as if Dealer had answered. Everything else, and
+these from a pane that doesn't keep running (no `DEALER_DAEMON_SOCKET` in its environment) or
+with `-t`, fails as before with exit 3. The CLI never starts a daemon, and it sends the daemon
+nothing else: no input, no new panes.
+
+The daemon also notes what the pane's program did meanwhile: bells (*unread*), OSC 9/777
+notifications (*unread*, with their text in the notification log), and the last OSC 9;4 progress
+and OSC 7501 status, which show as the usual working marks.
+
+**No macOS notifications while Dealer is closed**: the daemon has no bundle identity, and on
+reopening, old events only set marks (a burst of banners at launch would be noise). With
+`[notifications] log = true` the log records each one, as `away:` events.
 
 ## Protocol
 

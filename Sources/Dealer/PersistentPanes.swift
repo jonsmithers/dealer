@@ -54,9 +54,8 @@ final class DaemonStreamSlot: @unchecked Sendable {
         ops.forEach { apply($0, to: s!) }
     }
 
-    /// From now on, ops are dropped (the pane is elsewhere, or gone). Returns the stream it held:
-    /// a stream freed before its last write (a kill, a detach) is flushed never sends it, so the
-    /// caller keeps it until it closes (`PersistentPanes.retire`).
+    /// From now on, ops are dropped (the pane is elsewhere, or gone). Returns the stream it held, for
+    /// a last `kill()` or `detach()` (the stream outlives its own flush, #116).
     @discardableResult
     func drop() -> DaemonPaneStream? {
         lock.withLock {
@@ -121,12 +120,16 @@ final class DaemonPaneSession {
     private let queue: DispatchQueue
     /// Self-test: resyncs done (`overflow` → a new surface from a fresh snapshot).
     private(set) var resyncs = 0
+    /// What happened while no app was attached (#116), from the attach reply; replayed once the
+    /// pane exists (`bind`) and the stream starts.
+    private var away: DaemonAwayReport?
 
     init(id: Int, waitAfterCommand: Bool, attachment: DaemonAttachment, daemon: DaemonEndpoint) {
         self.id = id
         self.waitAfterCommand = waitAfterCommand
         self.daemon = daemon
         self.attachment = attachment
+        away = attachment.away
         queue = DispatchQueue(label: "dealer.persist.pane.\(id)")
         io = RemoteSurfaceIO(initialSnapshot: Self.surfaceSnapshot(attachment))
         wire(io)
@@ -148,7 +151,9 @@ final class DaemonPaneSession {
         io.onViewState = { focused, visible in slot.setView(DaemonViewState(focused: focused, visible: visible)) }
     }
 
-    /// The pane exists (its surface was made from `io`): start the stream.
+    /// The pane exists (its surface was made from `io`): start the stream, then replay what
+    /// happened while it was detached. The one place a pane's stream first starts, so a deferred
+    /// (lazy, #117) attach replays when it really attaches.
     func bind(_ pane: Pane) {
         self.pane = pane
         pane.daemon = self
@@ -164,6 +169,7 @@ final class DaemonPaneSession {
             }
         } else {
             start()
+            replayAway(fresh: true)
         }
     }
 
@@ -184,8 +190,19 @@ final class DaemonPaneSession {
         if let g, g.cols != a.size.cols || g.rows != a.size.rows,
            let again = try? PersistentPanes.shared.attachConnection(id: id, size: g, daemon: daemon) {
             attachment = again
+            if away == nil { away = again.away }  // anything that came in between
         }
         start()
+        replayAway(fresh: true)
+    }
+
+    /// Hands the attach reply's away report to `AwayReplay` (#116): the CLI's journal in order,
+    /// then the bells and notifications, then (for a new `Pane`, `fresh`) the current progress and
+    /// program status. A resync's pane already has those.
+    private func replayAway(fresh: Bool) {
+        guard let report = away, let pane else { return }
+        away = nil
+        AwayReplay.replay(report, on: pane, fresh: fresh)
     }
 
     private func start() {
@@ -215,11 +232,8 @@ final class DaemonPaneSession {
                     break
                 }
             },
-            closed: { [weak self, id] reason in
-                DispatchQueue.main.async {
-                    PersistentPanes.shared.retired(pane: id, generation: gen)
-                    self?.streamClosed(reason, generation: gen)
-                }
+            closed: { [weak self] reason in
+                DispatchQueue.main.async { self?.streamClosed(reason, generation: gen) }
             })
         slot.set(a.start(queue: queue, handler: handler))
     }
@@ -238,8 +252,10 @@ final class DaemonPaneSession {
             wire(next)
             io = next
             attachment = a
+            away = a.away
             pane.surface.replaceRemote(with: next)
             start()
+            replayAway(fresh: false)
             resyncs += 1
         } catch {
             NSLog("Dealer: couldn't reattach pane \(id) after an overflow: \(error)")
@@ -288,8 +304,7 @@ final class DaemonPaneSession {
         guard state == .attached else { return }
         state = .finished
         if let s = slot.drop() {
-            s.kill()
-            PersistentPanes.shared.retire(s, pane: id, generation: generation)
+            s.kill()  // goes out even though the stream is dropped now (#116's client fix)
         } else {
             PersistentPanes.shared.killDetached(id, daemon: daemon)
         }
@@ -300,10 +315,7 @@ final class DaemonPaneSession {
     func detach() {
         guard state == .attached else { return }
         state = .finished
-        if let s = slot.drop() {
-            s.detach()
-            PersistentPanes.shared.retire(s, pane: id, generation: generation)
-        }
+        slot.drop()?.detach()
         attachment = nil
     }
 
@@ -356,11 +368,6 @@ final class PersistentPanes {
     var bannerDismissed = false
     /// Live sessions by pane id.
     private(set) var sessions: [Int: DaemonPaneSession] = [:]
-    /// Streams told to kill or detach, kept until they close: one freed with its request still
-    /// queued closes its socket unsent, which the daemon takes for a detach (a closed pane lived on).
-    private var retiring: [String: DaemonPaneStream] = [:]
-    func retire(_ s: DaemonPaneStream, pane: Int, generation: Int) { retiring["\(pane).\(generation)"] = s }
-    func retired(pane: Int, generation: Int) { retiring["\(pane).\(generation)"] = nil }
     /// ⌘Q accepted: windows going away now detach, they don't kill.
     var quitting = false
     private var sweepQueued = false
@@ -464,10 +471,15 @@ final class PersistentPanes {
             guard let plan = LaunchPlan.forPane(id: id, workingDirectory: workingDirectory, command: command, input: input) else {
                 throw DaemonError("internal", "libghostty made no launch plan")
             }
+            // The pane's own daemon, for the CLI's fallback while Dealer is closed (#116). Daemon
+            // panes only: the app scrubs it from its own environment (`InheritedEnvironment`).
+            var daemonPlan = plan.daemonPlan
+            daemonPlan.env.removeAll { $0.hasPrefix("DEALER_DAEMON_SOCKET=") }
+            daemonPlan.env.append("DEALER_DAEMON_SOCKET=\(paths.socket)")
             // A new surface starts at 800x600 and is sized by the first layout; the daemon's grid
             // follows from its first resize (coalesced, #109).
             let size = DaemonGridSize(cols: 80, rows: 24)
-            try c.spawn(id: UInt64(id), plan: plan.daemonPlan, terminal: Self.terminalConfig(size: size))
+            try c.spawn(id: UInt64(id), plan: daemonPlan, terminal: Self.terminalConfig(size: size))
             spawned = id
             let a = try attachConnection(id: id, size: size)
             let s = DaemonPaneSession(id: id, waitAfterCommand: plan.waitAfterCommand, attachment: a, daemon: ownEndpoint)
@@ -566,7 +578,12 @@ final class PersistentPanes {
             sessions[s.id] = s
             return s
         } catch {
-            if let e = error as? DaemonError, e.code == "exited" { try? c.kill(record.id) }
+            if let e = error as? DaemonError, e.code == "exited" {
+                // Its program ended while Dealer was closed (#116): a fresh shell takes its place.
+                NotificationLog.decision(pane: nil, event: "away:exited", outcome: "ignored",
+                                         reason: "pane \(record.id)'s program exited with status \(e.exit?.exitCode ?? 0) while Dealer was closed; it restarts as a fresh shell")
+                try? c.kill(record.id)
+            }
             return nil
         }
     }
@@ -663,8 +680,9 @@ final class PersistentPanes {
         return trouble
     }
 
-    /// Self-test: the control connection, for calls a step makes itself.
-    var controlForTest: DaemonConnection? { control }
+    /// The daemon's control connection, if connected (main thread; its calls are synchronous):
+    /// for self-test steps and control-socket commands about the daemon (#117).
+    var daemonControl: DaemonConnection? { control }
 
     /// Self-test: pretend the daemon can't be started (`executableOverride` already points nowhere).
     func resetProblemForTest() { problem = nil; bannerDismissed = false; control?.close(); control = nil }

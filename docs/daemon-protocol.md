@@ -19,6 +19,7 @@ This page is the reference. Keep it in step with `Wire.swift` and `Messages.swif
 - **Terminal contents never go to disk or to the log.** Neither does a launch plan's
   environment, which holds the user's secrets: it travels on the socket only, and the daemon doesn't keep
   it past the spawn (its C copy is zeroed). The only file the daemon writes besides its lock is the pane-id counter.
+  The journal and the since-detach bells and notifications (#116) live in its memory only, and are never logged.
 - **Kill only your own daemon, by pid.** The self-test starts its daemons on temporary paths with
   `--exit-with-client`, so a run can't leave daemons or shells behind. Never connect to, start or
   kill the user's real daemon (`~/Library/Application Support/Dealer/daemon`) from a test.
@@ -157,7 +158,8 @@ A REQUEST is `{"id": N, "op": "...", ...}`. The daemon answers with a REPLY carr
 | `kill` | `pane` | | SIGHUP to the child's process group, then the pty closes; also forgets an exit record |
 | `status` | | `status` | Daemon pid, counts, signature check, last id, and the caller's pid and signing identifier as read from its audit token |
 | `text` | `pane` | `text` | The screen and scrollback as plain text, soft wraps joined (tests, the CLI later) |
-| `attach` | `pane`, `size`, optional `view`, `theme` | `pane`, `snapshotBytes`, `size` | Turns the connection into the pane's stream, below |
+| `journal` | `pane`, `entry` | | The CLI's fallback while the app isn't answering (#116): keeps one hook or job call for the pane's next attach. See "While the app is away" |
+| `attach` | `pane`, `size`, optional `view`, `theme` | `pane`, `snapshotBytes`, `size`, optional `away` | Turns the connection into the pane's stream, below |
 | `resize` | `size`, optional `pane` | | On a stream: its pane. Else `pane` |
 | `theme` | `theme`, optional `pane` | | Same |
 | `view` | `view`, optional `pane` | | Same |
@@ -172,11 +174,15 @@ and INPUT frames.
 
 ## The pane stream
 
+`list`'s `DaemonPaneInfo` also has `pending`: how many journal entries, bells and notifications wait
+for the pane's next attach (#116).
+
 `attach` resizes the pane's pty and terminal to the request's `size` first, so the snapshot is at
 the pane's grid (#109: no reflow, scroll regions survive, compressed history stays compressed).
 Then, in order:
 
-1. REPLY with `snapshotBytes` and the `size` it was taken at.
+1. REPLY with `snapshotBytes`, the `size` it was taken at, and `away` when there's anything to
+   show (below).
 2. `snapshotBytes` bytes of SNAPSHOT frames: one GHOSTSNP snapshot (READY, history, FINISH),
    including any unfinished escape sequence (the terminal tracks a continuation of up to 8 MiB
    from its first byte).
@@ -204,6 +210,40 @@ connection gets `replaced` and is closed. A detached pane counts as unfocused an
 
 The remote surface gets foreground pid and tty name from `process` (#113 pushes them into the
 surface with `ghostty_surface_io_set_process_info`). The pty's fd never leaves the daemon.
+
+## While the app is away (#116)
+
+Things happen to a pane while no app is attached: Claude Code's hooks call `dealer`, `dealer run`
+jobs finish, programs ring the bell or report progress. The daemon keeps them, in memory only, and
+hands them over in the next attach's REPLY as `away` (`DaemonAwayReport`):
+
+| Field | What | |
+| --- | --- | --- |
+| `journal` | `DaemonJournalEntry`s, in order | Handed over once |
+| `bells` | BELs while detached | Handed over once |
+| `notifications` | OSC 9 / 777 desktop notifications while detached (`title`, `body`, `atMs`), the latest 32 | Handed over once |
+| `progress` | The current OSC 9;4 state | Every attach (the snapshot doesn't carry it) |
+| `programStatus` | The current OSC 7501 records | Every attach |
+
+`away` is absent when all of it is empty. Bells and notifications count only while no client is
+attached: an attached app's surface parses the same bytes. The app replays the report through its
+own controller methods (`AwayReplay`) and sends no macOS notification for any of it.
+
+**The journal.** When the app's control socket isn't answering, `dealer` (the app binary, so the
+peer check sees the app's identity) sends `journal` to the daemon named by the pane's
+`DEALER_DAEMON_SOCKET`. Only three commands are kept (`DaemonJournalEntry.commands`); the daemon
+refuses everything else with `bad_request`, and a pane it doesn't have live with `no_such_pane`:
+
+| `command` | Fields |
+| --- | --- |
+| `notify` | `state` (unread, done, waiting, failed, none), `title`, `body`, `hold`, `source` (the hook's log label) |
+| `agent-session` | `agent`, `session`, `transcript`, `end` (recording or ending one; never the print form) |
+| `job-done` | `status` |
+
+The daemon stamps `atMs`, keeps at most 256 entries per pane (oldest dropped), and caps string
+lengths. `notified` is reserved for a later helper that posts notifications while the app is
+closed (#122); nothing sets it yet. The CLI never starts a daemon and sends nothing else on that
+path: no input, spawn or attach. An entry for a pane that's attached waits for its next attach.
 
 ## Flow control
 
@@ -316,21 +356,21 @@ stream.detach()                 // or stream.kill()
 ```
 
 - `DaemonConnection`: one socket after the handshake (`welcome`, `nonce`). Its control calls
-  (`allocateIDs`, `spawn`, `list`, `kill`, `resize(_:to:)`, `status`, `text`) are synchronous with
+  (`allocateIDs`, `spawn`, `list`, `kill`, `resize(_:to:)`, `status`, `text`, `journal`) are synchronous with
   a timeout; don't call them concurrently, and keep them off the main thread if a stall matters.
   `attach` spends the connection (one connection per pane).
-- `DaemonAttachment`: the snapshot, and `start(queue:handler:)`. Output that arrives meanwhile
-  waits in the socket.
+- `DaemonAttachment`: the snapshot, `away` (#116), and `start(queue:handler:)`. Output that
+  arrives meanwhile waits in the socket.
 - `DaemonPaneStream`: every method is non-blocking and thread-safe; writes go out in call order.
   Callbacks run on the given queue (a private serial queue by default), in stream order.
-  `pauseReading`/`resumeReading` are for flow control and tests.
+  `pauseReading`/`resumeReading` are for flow control and tests. A queued write keeps the
+  stream alive until it's out, so `kill()`/`detach()` (or input) right before the last reference
+  goes still reaches the daemon (#116; it used to close the socket unsent, #115).
 - `DaemonPaths`, `DaemonLauncher.spawn`, `DaemonLauncher.connectOrSpawn`: where the daemon lives
   and how to start it.
 
 ## Not here yet
 
 Left to later issues, with hooks in place: the app side of persistent panes (#115: lifecycle,
-session.json, mapping `LaunchPlan` → `DaemonLaunchPlan`, generations), state from while the app was
-closed (#116: bells, notifications, attention; an all-panes event subscription would be a new op),
-lazy attach and the CLI (#117), and daemon upgrades across builds (#118: the snapshot format has
+session.json, mapping `LaunchPlan` → `DaemonLaunchPlan`, generations), lazy attach and the CLI (#117), and daemon upgrades across builds (#118: the snapshot format has
 no compatibility guarantee, so the app and the daemon must come from the same Ghostty pin).

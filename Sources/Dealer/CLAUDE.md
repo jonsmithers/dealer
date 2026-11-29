@@ -155,8 +155,15 @@
   same bytes: the daemon's metadata events are ignored except `process` (→ `setProcessInfo`),
   `exited`, `overflow` (→ `resync`: a new ghostty surface in the same `SurfaceView` from a fresh
   attach, `replaceRemote`) and `replaced` (shown as elsewhere, not killed on close).
-- **A stream told to kill or detach must outlive its flush** (`PersistentPanes.retire`): freed
-  with the request queued, it closed its socket unsent and the daemon took the close for a detach.
+- **A stream told to kill or detach outlives its flush** (fixed in the client, #116: a queued write
+  holds the `DaemonPaneStream` strongly), so `slot.drop()?.kill()` is enough; before, it closed its
+  socket unsent and the daemon took the close for a detach.
+- **While away (#116):** the attach reply's `away` report is replayed by `AwayReplay` from
+  `DaemonPaneSession.bind` (and resync): the CLI's journal through `ControlHandler.handle`, then
+  bells/OSC 9 through `setAttention`, then (new `Pane` only) progress and 7501 records.
+  `AwayReplay.active` keeps `AttentionNotifier` from posting. The CLI's fallback (`CLIFallback`)
+  uses the pane's `DEALER_DAEMON_SOCKET` (daemon plans only; `InheritedEnvironment` scrubs it).
+  Daemon job panes keep their job in session.json (`PaneSnapshot.job`). Tests: `away:`.
 - **Closing kills, quitting detaches.** The close paths (`remove(_:)`, `remove(tab:)`,
   `remove(workspace:)`, `windowShouldClose`, `windowWillClose`) call `PersistentPanes.closing`;
   `sweepSoon` (after `finishChange`) catches any other path. `applicationShouldTerminate` sets

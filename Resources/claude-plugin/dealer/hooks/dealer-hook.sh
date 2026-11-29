@@ -2,6 +2,8 @@
 # Claude Code hook -> `dealer notify` (issue #12), or -> `dealer agent-session` for SessionStart and
 # SessionEnd (#93: the session a relaunch resumes). Usage: dealer-hook.sh <event>; hook JSON on stdin.
 # Prints nothing and always exits 0, so it never makes a permission decision or blocks Claude.
+# While Dealer is closed, a pane that keeps running (#116) hands these calls to dealer-daemon,
+# which keeps them until Dealer reopens: the CLI does that by itself, nothing changes here.
 
 # Only in a Dealer pane, only for interactive sessions (a nested `claude -p` that an agent runs from
 # its Bash tool has CLAUDE_CODE_ENTRYPOINT=sdk-cli and must not mark the pane), and not when the

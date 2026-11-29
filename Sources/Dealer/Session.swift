@@ -16,6 +16,9 @@ struct PaneSnapshot: Codable {
     /// The pane's program runs in dealer-daemon (#115): restore reattaches it when it's still
     /// there, else starts a fresh shell as for any pane. Absent for local panes and in older files.
     var daemonPane: DaemonPaneSnapshot? = nil
+    /// The `dealer run` job a daemon pane runs (#116): it outlives the app, so its `job-done` may come
+    /// after the relaunch, or from while Dealer was closed. Absent otherwise.
+    var job: JobSnapshot? = nil
 }
 
 struct TabSnapshot: Codable {
@@ -112,8 +115,9 @@ extension TerminalWindowController {
         var focusedPane: Pane?
         func paneTree(_ n: Node<Pane>) -> TreeSnapshot<PaneSnapshot> {
             if let p = n.leaf {
+                let daemonPane = p.daemon?.snapshot
                 return .leaf(PaneSnapshot(pwd: p.pwd, title: p.shellTitle, focused: p === focusedPane, agentSession: p.agentSession,
-                                          daemonPane: p.daemon?.snapshot))
+                                          daemonPane: daemonPane, job: daemonPane == nil ? nil : ControlJobs.snapshot(for: p)))
             }
             return .split(axis: n.axis, ratio: n.ratio, a: paneTree(n.a!), b: paneTree(n.b!))
         }
@@ -176,6 +180,7 @@ extension TerminalWindowController {
                     let p = makePane(workingDirectory: ps.pwd, daemon: session)
                     p.shellTitle = ps.title
                     p.agentSession = ps.agentSession
+                    if let job = ps.job { ControlJobs.restore(job, for: p) }  // #116
                     if ps.focused { focus = p }
                     return Node(p)
                 }
