@@ -20,7 +20,19 @@ struct DaemonPaneSnapshot: Codable, Equatable {
     /// The plan's `waitAfterCommand` (a `--command` pane stays after its program exits). The
     /// daemon doesn't keep the plan, so the session does.
     var waitAfterCommand: Bool? = nil
-    // #118 (daemon generations): a generation or socket name for this pane would go here.
+    /// The generation of the daemon holding it (#118), its token (`p1-83fb95624b04-dealer.2`);
+    /// nil in a session written before #118, meaning the app's own. Restore finds a pane by its
+    /// id in every generation's daemon (ids are unique across them); this says where it was.
+    var generation: String? = nil
+}
+
+/// Which daemon a pane lives in (#118): the app's own generation's, or an older build's that
+/// still held panes after an update.
+struct DaemonEndpoint: Equatable {
+    var generation: DaemonGeneration
+    /// How this app attaches there: GHOSTSNP snapshots when its Ghostty reads that generation's,
+    /// else the screen as VT.
+    var format: DaemonAttachFormat
 }
 
 /// Thread-safe buffer in front of a pane's stream: the surface may write (a focus report, the
@@ -95,6 +107,8 @@ final class DaemonPaneSession {
 
     let id: Int
     let waitAfterCommand: Bool
+    /// The daemon it lives in (#118).
+    let daemon: DaemonEndpoint
     private(set) var io: RemoteSurfaceIO
     private(set) weak var pane: Pane?
     private(set) var state: State = .attached
@@ -108,21 +122,28 @@ final class DaemonPaneSession {
     /// Self-test: resyncs done (`overflow` → a new surface from a fresh snapshot).
     private(set) var resyncs = 0
 
-    init(id: Int, waitAfterCommand: Bool, attachment: DaemonAttachment) {
+    init(id: Int, waitAfterCommand: Bool, attachment: DaemonAttachment, daemon: DaemonEndpoint) {
         self.id = id
         self.waitAfterCommand = waitAfterCommand
+        self.daemon = daemon
         self.attachment = attachment
         queue = DispatchQueue(label: "dealer.persist.pane.\(id)")
-        io = RemoteSurfaceIO(initialSnapshot: attachment.snapshot)
+        io = RemoteSurfaceIO(initialSnapshot: Self.surfaceSnapshot(attachment))
         wire(io)
     }
+
+    /// What a surface is created from: the GHOSTSNP snapshot, or nothing for a VT attach (#118),
+    /// whose screen is fed as output when the stream starts.
+    private static func surfaceSnapshot(_ a: DaemonAttachment) -> Data? { a.format == .snapshot ? a.snapshot : nil }
 
     private func wire(_ io: RemoteSurfaceIO) {
         io.waitAfterCommand = waitAfterCommand
         let slot = self.slot
         io.onWrite = { slot.send(input: $0) }
-        io.onResize = { s in
-            slot.resize(DaemonGridSize(cols: s.columns, rows: s.rows, widthPx: s.widthPx, heightPx: s.heightPx))
+        io.onResize = { [weak self] s in
+            let g = DaemonGridSize(cols: s.columns, rows: s.rows, widthPx: s.widthPx, heightPx: s.heightPx)
+            slot.resize(g)
+            DispatchQueue.main.async { self?.surfaceResized(g) }
         }
         io.onViewState = { focused, visible in slot.setView(DaemonViewState(focused: focused, visible: visible)) }
     }
@@ -131,12 +152,47 @@ final class DaemonPaneSession {
     func bind(_ pane: Pane) {
         self.pane = pane
         pane.daemon = self
+        if attachment?.format == .vt {
+            // VT (#118) must be parsed at the grid it was formatted at (its cursor positions count
+            // from the screen's top), and a new surface's terminal takes its laid-out grid only
+            // after a coalesced resize. So wait for that resize (`onResize` at the view's grid), or
+            // half a second when none comes (the grid was right from the start).
+            vtWaiting = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.vtWaiting else { return }
+                self.startVT(at: self.grid)
+            }
+        } else {
+            start()
+        }
+    }
+
+    /// Set from `bind` until a VT attach starts its stream.
+    private var vtWaiting = false
+
+    /// The surface's terminal resized (main thread): a VT attach waiting for its grid can start.
+    private func surfaceResized(_ g: DaemonGridSize) {
+        guard vtWaiting, let now = grid, now.cols == g.cols, now.rows == g.rows else { return }
+        startVT(at: g)
+    }
+
+    /// Starts a VT attach at the surface's grid: when it isn't the one the screen was formatted
+    /// at, attaches again at it first (nothing was fed yet).
+    private func startVT(at g: DaemonGridSize?) {
+        vtWaiting = false
+        guard state == .attached, let a = attachment else { return }
+        if let g, g.cols != a.size.cols || g.rows != a.size.rows,
+           let again = try? PersistentPanes.shared.attachConnection(id: id, size: g, daemon: daemon) {
+            attachment = again
+        }
         start()
     }
 
     private func start() {
         guard let a = attachment else { return }
         attachment = nil
+        // VT goes in as the first output, ahead of the stream's (both feed `inbound` in order).
+        if a.format == .vt { io.feed(a.snapshot) }
         generation += 1
         let gen = generation
         let io = self.io
@@ -177,8 +233,8 @@ final class DaemonPaneSession {
         guard state == .attached, let pane else { return }
         slot.set(nil)
         do {
-            let a = try PersistentPanes.shared.attachConnection(id: id, size: grid ?? DaemonGridSize(cols: 80, rows: 24))
-            let next = RemoteSurfaceIO(initialSnapshot: a.snapshot)
+            let a = try PersistentPanes.shared.attachConnection(id: id, size: grid ?? DaemonGridSize(cols: 80, rows: 24), daemon: daemon)
+            let next = RemoteSurfaceIO(initialSnapshot: Self.surfaceSnapshot(a))
             wire(next)
             io = next
             attachment = a
@@ -224,7 +280,7 @@ final class DaemonPaneSession {
         }
         io.setProcessInfo(pid: 0, ttyName: "")
         PersistentPanes.shared.forget(self)
-        PersistentPanes.shared.noteDaemonLost()
+        if daemon.generation == PersistentPanes.shared.generation { PersistentPanes.shared.noteDaemonLost() }
     }
 
     /// The pane was closed: kill its program (SIGHUP to its process group) or forget its exit record.
@@ -235,7 +291,7 @@ final class DaemonPaneSession {
             s.kill()
             PersistentPanes.shared.retire(s, pane: id, generation: generation)
         } else {
-            PersistentPanes.shared.killDetached(id)
+            PersistentPanes.shared.killDetached(id, daemon: daemon)
         }
         attachment = nil
     }
@@ -253,7 +309,8 @@ final class DaemonPaneSession {
 
     var snapshot: DaemonPaneSnapshot? {
         state == .attached || state == .elsewhere
-            ? DaemonPaneSnapshot(id: UInt64(id), waitAfterCommand: waitAfterCommand ? true : nil) : nil
+            ? DaemonPaneSnapshot(id: UInt64(id), waitAfterCommand: waitAfterCommand ? true : nil,
+                                 generation: daemon.generation.token) : nil
     }
 }
 
@@ -262,9 +319,27 @@ final class PersistentPanes {
     /// Posted when `problem` changes (the banner follows it).
     static let didChange = Notification.Name("DealerPersistentPanesDidChange")
 
-    /// The daemon's directory: the user's (`DaemonPaths.standard()`, or `DEALER_DAEMON_DIR`), or a
-    /// fresh temp one in self-test and demo mode, which never touch the user's daemon.
-    lazy var paths: DaemonPaths = SelfTest.enabled ? DaemonPaths.temporary(tag: "app") : DaemonPaths.standard()
+    /// The daemon directory: the user's (`DaemonPaths.standard()`, or `DEALER_DAEMON_DIR`), or a
+    /// fresh temp one in self-test and demo mode, which never touch the user's daemons. Every
+    /// generation's daemon lives in it (#118); `paths` is the app's own generation's.
+    lazy var directory: String = (SelfTest.enabled ? DaemonPaths.temporary(tag: "app", generation: generation)
+                                                   : DaemonPaths.standard(generation: generation)).directory
+    var paths: DaemonPaths { DaemonPaths(directory: directory, generation: generation) }
+
+    /// The protocol versions this app speaks and the libghostty it links, which make its
+    /// generation (#118). Self-test seams: a step poses as another build by setting them (its
+    /// own daemon is then started posing as the same, `spawnArguments`).
+    var versions: [UInt32] = DaemonWire.supportedVersions
+    lazy var versionString: String = GhosttyVersion.linked
+    var generation: DaemonGeneration {
+        DaemonGeneration(protocolVersion: versions.max() ?? DaemonWire.protocolVersion, versionString: versionString)
+    }
+    var ownEndpoint: DaemonEndpoint { DaemonEndpoint(generation: generation, format: .snapshot) }
+    /// A test pose reaches the app's own daemon too, so it names its socket as the app expects.
+    private var spawnArguments: [String] {
+        guard versions != DaemonWire.supportedVersions || versionString != GhosttyVersion.linked else { return [] }
+        return ["--test-protocol-versions", versions.map(String.init).joined(separator: ","), "--test-version-string", versionString]
+    }
     /// Self-test seam: another dealer-daemon (or none, for the fallback).
     var executableOverride: String?
     var executable: String {
@@ -291,8 +366,10 @@ final class PersistentPanes {
     private var sweepQueued = false
 
     // Restore state, from `prepareRestore` until the launch's restore and recovery are done.
-    private var known: [UInt64: DaemonPaneInfo] = [:]
+    private var known: [UInt64: (DaemonPaneInfo, DaemonEndpoint)] = [:]
     private var claimed: Set<UInt64> = []
+    /// Older generations' daemons found by `prepareRestore` (#118), until `orphans()`.
+    private var others: [DaemonGeneration: DaemonConnection] = [:]
 
     var hasDaemonPanes: Bool { !sessions.isEmpty }
     /// Whether session.json is saved on change (`SessionAutosave`): shells now outlive a crash.
@@ -311,13 +388,18 @@ final class PersistentPanes {
                 var pid: pid_t = 0
                 c = try DaemonLauncher.connectOrSpawn(
                     executable: executable, paths: paths, client: "Dealer", exitWithClient: SelfTest.enabled,
-                    logPath: SelfTest.enabled ? paths.directory + ".log" : nil, timeout: 5, spawned: &pid)
+                    extraArguments: spawnArguments,
+                    logPath: SelfTest.enabled ? paths.directory + ".log" : nil, timeout: 5, versions: versions, spawned: &pid)
                 if pid != 0 { spawnedPID = pid }
             } else {
-                c = try DaemonConnection(socket: paths.socket, client: "Dealer", timeout: 5)
+                c = try DaemonConnection(socket: paths.socket, client: "Dealer", timeout: 5, versions: versions)
             }
-            // #118 (daemon generations): a daemon from another build would be told apart here,
-            // by `c.welcome.vtVersion` against the app's pin.
+            // #118: the socket is named after our generation, so the daemon there must be of it.
+            // (Older generations' daemons are reached through `scanOtherGenerations`.)
+            guard c.welcome.daemonGeneration == generation else {
+                c.close()
+                throw DaemonError("generation", "the daemon at \(paths.socket) is generation \(c.welcome.daemonGeneration), not \(generation)")
+            }
             control = c
             return c
         } catch {
@@ -326,11 +408,13 @@ final class PersistentPanes {
         }
     }
 
-    /// A new connection attached to `id` at `size`: the snapshot is in hand, the stream not started.
-    func attachConnection(id: Int, size: DaemonGridSize) throws -> DaemonAttachment {
-        let c = try DaemonConnection(socket: paths.socket, client: "Dealer", timeout: 5)
+    /// A new connection attached to `id` at `size` in `daemon` (the app's own by default): the
+    /// snapshot (or VT, #118) is in hand, the stream not started.
+    func attachConnection(id: Int, size: DaemonGridSize, daemon: DaemonEndpoint? = nil) throws -> DaemonAttachment {
+        let d = daemon ?? ownEndpoint
+        let c = try DaemonConnection(socket: paths.with(d.generation).socket, client: "Dealer", timeout: 5, versions: versions)
         return try c.attach(pane: UInt64(id), size: size, view: DaemonViewState(focused: false, visible: false),
-                            theme: Self.theme())
+                            theme: Self.theme(), format: d.format)
     }
 
     private func fail(_ why: String) {
@@ -386,7 +470,7 @@ final class PersistentPanes {
             try c.spawn(id: UInt64(id), plan: plan.daemonPlan, terminal: Self.terminalConfig(size: size))
             spawned = id
             let a = try attachConnection(id: id, size: size)
-            let s = DaemonPaneSession(id: id, waitAfterCommand: plan.waitAfterCommand, attachment: a)
+            let s = DaemonPaneSession(id: id, waitAfterCommand: plan.waitAfterCommand, attachment: a, daemon: ownEndpoint)
             sessions[id] = s
             return s
         } catch {
@@ -406,30 +490,78 @@ final class PersistentPanes {
 
     /// Before windows are restored: connects when the setting is on (starting the daemon) or the
     /// session names daemon panes (connecting only: with the setting off nothing new is started),
-    /// lists the daemon's panes, and keeps local ids above every daemon id.
+    /// lists the daemon's panes, and keeps local ids above every daemon id. Then the same for
+    /// every older generation's daemon still in the directory (#118), whose panes are restored
+    /// and recovered like the app's own; nothing new ever goes there.
     func prepareRestore(_ session: SessionSnapshot?) {
         let named = session?.windows.flatMap(\.daemonPanes).map(\.id) ?? []
         known = [:]
         claimed = []
         named.forEach { Pane.reserveIDs(through: Int($0)) }
-        guard Settings.keepPanesRunning || !named.isEmpty, let c = connection(spawn: Settings.keepPanesRunning) else { return }
-        do {
-            for p in try c.list() { known[p.id] = p }
-            Pane.reserveIDs(through: Int(try c.status().lastPaneID))
-        } catch {
-            NSLog("Dealer: couldn't list dealer-daemon's panes: \(Self.describe(error))")
+        guard Settings.keepPanesRunning || !named.isEmpty else { return }
+        if let c = connection(spawn: Settings.keepPanesRunning) {
+            do {
+                for p in try c.list() { known[p.id] = (p, ownEndpoint) }
+                Pane.reserveIDs(through: Int(try c.status().lastPaneID))
+            } catch {
+                NSLog("Dealer: couldn't list dealer-daemon's panes: \(Self.describe(error))")
+            }
         }
+        scanOtherGenerations()
+    }
+
+    /// Connects to every other generation's daemon in the directory and lists its panes into
+    /// `known`. Kept until `orphans()`: an old daemon exits once it has no panes and no clients.
+    private func scanOtherGenerations() {
+        for socket in paths.generationSockets() where socket != paths.socket {
+            let c: DaemonConnection
+            do { c = try DaemonConnection(socket: socket, client: "Dealer", timeout: 3, versions: versions) } catch {
+                // A stale socket (that daemon is gone), or one that shares no protocol version
+                // with us: its panes stay where they are.
+                if case DaemonProtocolError.rejected(let r) = error {
+                    NSLog("Dealer: the daemon at \(socket) refused us (\(r.reason): \(r.message)); its panes stay there")
+                }
+                continue
+            }
+            let gen = c.welcome.daemonGeneration
+            let format: DaemonAttachFormat
+            if generation.readsSnapshots(of: gen) {
+                format = .snapshot
+            } else if c.welcome.has(DaemonCapability.attachVT) {
+                format = .vt
+            } else {
+                NSLog("Dealer: the generation \(gen) daemon at \(socket) can't send VT; its panes stay there")
+                c.close()
+                continue
+            }
+            guard gen != generation, others[gen] == nil else { c.close(); continue }
+            do {
+                let endpoint = DaemonEndpoint(generation: gen, format: format)
+                for p in try c.list() where known[p.id] == nil { known[p.id] = (p, endpoint) }
+                Pane.reserveIDs(through: Int(try c.status().lastPaneID))
+                others[gen] = c
+                NSLog("Dealer: found a generation \(gen) daemon (pid \(c.welcome.daemonPID)); attaching its panes with \(format == .vt ? "VT" : "snapshots")")
+            } catch {
+                c.close()
+            }
+        }
+    }
+
+    /// The connection a restore step uses for `daemon`: the control connection, or the scan's.
+    private func restoreConnection(_ daemon: DaemonEndpoint) -> DaemonConnection? {
+        daemon.generation == generation ? connection(spawn: false) : others[daemon.generation]
     }
 
     /// A session pane to reattach, or nil to start a fresh shell instead (gone, exited, or open
     /// somewhere else). An exit record is forgotten here: the fresh shell replaces it.
     func restore(_ record: DaemonPaneSnapshot) -> DaemonPaneSession? {
         claimed.insert(record.id)
-        guard let info = known[record.id], let c = connection(spawn: false) else { return nil }
+        guard let (info, daemon) = known[record.id], let c = restoreConnection(daemon) else { return nil }
         if info.attached { return nil }  // another Dealer has it: don't fight over it
         do {
-            let a = try attachConnection(id: Int(record.id), size: info.size)
-            let s = DaemonPaneSession(id: Int(record.id), waitAfterCommand: record.waitAfterCommand ?? false, attachment: a)
+            let a = try attachConnection(id: Int(record.id), size: info.size, daemon: daemon)
+            let s = DaemonPaneSession(id: Int(record.id), waitAfterCommand: record.waitAfterCommand ?? false, attachment: a,
+                                      daemon: daemon)
             Pane.reserveIDs(through: s.id)
             sessions[s.id] = s
             return s
@@ -439,12 +571,18 @@ final class PersistentPanes {
         }
     }
 
-    /// After the windows are restored: the daemon's panes that no window named, attached (not
+    /// After the windows are restored: the daemons' panes that no window named, attached (not
     /// open elsewhere), and still showing something. #116 may want the bare exit records too.
+    /// Closes the older generations' connections: from here on their daemons only serve the
+    /// panes' own streams, and exit after the last one closes.
     func orphans() -> [DaemonPaneSession] {
-        defer { known = [:]; claimed = [] }
-        guard control != nil else { return [] }
-        let ids = known.values.filter { !claimed.contains($0.id) && !$0.attached && !($0.exit != nil && $0.pid == 0) }
+        defer {
+            known = [:]
+            claimed = []
+            others.values.forEach { $0.close() }
+            others = [:]
+        }
+        let ids = known.values.map(\.0).filter { !claimed.contains($0.id) && !$0.attached && !($0.exit != nil && $0.pid == 0) }
             .map(\.id).sorted()
         return ids.compactMap { id in restore(DaemonPaneSnapshot(id: id)) }
     }
@@ -461,9 +599,15 @@ final class PersistentPanes {
         if sessions[s.id] === s { sessions[s.id] = nil }
     }
 
-    /// Kills a pane without a stream (the stream was cut, between attaches).
-    func killDetached(_ id: Int) {
-        try? connection(spawn: false)?.kill(UInt64(id))
+    /// Kills a pane without a stream (the stream was cut, between attaches). In an older
+    /// generation's daemon over a connection of its own (#118), so none is kept open there.
+    func killDetached(_ id: Int, daemon: DaemonEndpoint? = nil) {
+        guard let d = daemon, d.generation != generation else {
+            try? connection(spawn: false)?.kill(UInt64(id))
+            return
+        }
+        if let c = others[d.generation] { try? c.kill(UInt64(id)); return }
+        try? DaemonConnection(socket: paths.with(d.generation).socket, client: "Dealer", timeout: 3, versions: versions).kill(UInt64(id))
     }
 
     /// The safety net after structural changes: a session whose pane is in no open window was
@@ -495,9 +639,13 @@ final class PersistentPanes {
         for s in Array(sessions.values) { s.kill(); forget(s) }
         control?.close()
         control = nil
+        others.values.forEach { $0.close() }
+        others = [:]
         problem = nil
         bannerDismissed = false
         executableOverride = nil
+        versions = DaemonWire.supportedVersions
+        versionString = GhosttyVersion.linked
         var trouble: String?
         if let pid = spawnedPID {
             var st: Int32 = 0
@@ -508,9 +656,9 @@ final class PersistentPanes {
             }
             spawnedPID = nil
         }
-        try? FileManager.default.removeItem(atPath: paths.directory)
-        if SelfTest.env("SELFTEST_DAEMON_DEBUG") == nil { try? FileManager.default.removeItem(atPath: paths.directory + ".log") }
-        paths = DaemonPaths.temporary(tag: "app")
+        try? FileManager.default.removeItem(atPath: directory)
+        if SelfTest.env("SELFTEST_DAEMON_DEBUG") == nil { try? FileManager.default.removeItem(atPath: directory + ".log") }
+        directory = DaemonPaths.temporary(tag: "app", generation: generation).directory
         NotificationCenter.default.post(name: Self.didChange, object: nil)
         return trouble
     }

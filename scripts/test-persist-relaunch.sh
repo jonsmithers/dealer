@@ -27,10 +27,18 @@ DAEMON=""
 DEFAULT_SOCK="$HOME/Library/Application Support/Dealer/dealer.sock"
 [ -e "$DEFAULT_SOCK" ] && HAD_DEFAULT_SOCK=1 || HAD_DEFAULT_SOCK=0
 
+# The daemon holds its generation's lock in the directory, daemon-<hash>.lock (#118).
+daemon_pid() {
+  for l in "$T"/d/daemon-*.lock; do
+    [ -e "$l" ] && lsof -t "$l" 2>/dev/null | head -1 && return 0
+  done
+  return 0
+}
+
 cleanup() {
   for p in $APPS; do kill "$p" 2>/dev/null || true; done
   # The daemon holds its directory's lock; SIGTERM ends it and every pane's shell.
-  [ -z "$DAEMON" ] && [ -e "$T/d/daemon.lock" ] && DAEMON=$(lsof -t "$T/d/daemon.lock" 2>/dev/null | head -1 || true)
+  [ -z "$DAEMON" ] && DAEMON=$(daemon_pid)
   [ -n "$DAEMON" ] && kill "$DAEMON" 2>/dev/null || true
   for p in $APPS $DAEMON; do
     i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
@@ -116,7 +124,7 @@ program_status working "Persist relaunch test: quit"
 quit
 grep -q '"daemonPane"' "$DEALER_SESSION_FILE" || fail "session.json names no daemon pane"
 kill -0 "$FG1" 2>/dev/null || fail "sleep $FG1 died with the quit"
-DAEMON=$(lsof -t "$T/d/daemon.lock" 2>/dev/null | head -1 || true)
+DAEMON=$(daemon_pid)
 [ -n "$DAEMON" ] || fail "no daemon running after the quit"
 echo "quit: sleep $FG1 and dealer-daemon $DAEMON still run"
 

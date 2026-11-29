@@ -20,6 +20,16 @@ struct DaemonOptions {
     var peerRequirement: String?
     /// With no panes and no clients, exit after this long.
     var idleExit: TimeInterval = 10
+    /// The protocol versions it speaks, native first (#118). Tests fake another build's with
+    /// `--test-protocol-versions`; the wire behavior stays this build's.
+    var versions: [UInt32] = DaemonWire.supportedVersions
+    /// libghostty-vt's version string, as WELCOME and `status` report it and the generation is
+    /// derived from. Tests fake an older build's with `--test-version-string`.
+    var vtVersion = vtBuildInfo(GHOSTTY_BUILD_INFO_VERSION_STRING)
+
+    var nativeVersion: UInt32 { versions.first ?? DaemonWire.protocolVersion }
+    /// This daemon's generation (#118): its socket and lock names in the shared directory.
+    var generation: DaemonGeneration { DaemonGeneration(protocolVersion: nativeVersion, versionString: vtVersion) }
 }
 
 func log(_ s: String) {
@@ -49,7 +59,7 @@ final class Daemon {
     /// Refused connections, kept until their REJECT is out.
     private var refused: [ObjectIdentifier: ClientConnection] = [:]
     private var everHadClient = false
-    private var ids: PaneIDStore
+    private let ids: PaneIDStore
     private var idleCheckPending = false
     private var shuttingDown = false
     /// Killed children not reaped yet: SIGKILLed if they outlive the hangup.
@@ -58,15 +68,14 @@ final class Daemon {
     init(options: DaemonOptions) {
         self.options = options
         signature = SignaturePolicy.make(override: options.peerRequirement)
-        ids = PaneIDStore(path: options.paths.directory + "/pane-ids")
+        ids = PaneIDStore(path: options.paths.paneIDs, lockPath: options.paths.paneIDsLock)
     }
 
     func start() -> Never {
         prepareDirectory()
         takeLock()
-        ids.load()
         listen()
-        log("listening (protocol \(DaemonWire.protocolVersion), libghostty-vt \(vtBuildInfo(GHOSTTY_BUILD_INFO_VERSION_STRING)))\(options.exitWithClient ? ", exits with its client" : "")")
+        log("listening (generation \(options.generation), protocol \(options.versions.map(String.init).joined(separator: ",")), libghostty-vt \(options.vtVersion))\(options.exitWithClient ? ", exits with its client" : "")")
         if !signature.isEnforced { log("peer signature check is \(signature.description); only the uid check applies") }
         handleSignals()
         repeating(every: 0.5) { [weak self] in self?.panes.values.forEach { if $0.attached != nil { $0.refreshProcess() } } }
@@ -89,14 +98,20 @@ final class Daemon {
         if st.st_mode & 0o077 != 0 { chmod(dir, 0o700) }
     }
 
-    /// One daemon per directory: a second one exits quietly, and clients reach the first.
+    /// One daemon per generation and directory (#118): a second one exits quietly, and clients
+    /// reach the first. The lock file then says who holds it (generation token, pid), for
+    /// `dealer daemon list`; nothing else is in it.
     private func takeLock() {
-        lockFD = open(options.paths.directory + "/daemon.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard lockFD >= 0 else { fatal("open daemon.lock: \(String(cString: strerror(errno)))") }
+        let path = options.paths.lock
+        lockFD = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { fatal("open \(path): \(String(cString: strerror(errno)))") }
         if flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
-            log("another dealer-daemon holds \(options.paths.directory); exiting")
+            log("another dealer-daemon of generation \(options.generation) holds \(options.paths.directory); exiting")
             exit(0)
         }
+        let line = "generation \(options.generation.token)\npid \(getpid())\n"
+        _ = ftruncate(lockFD, 0)
+        _ = line.withCString { pwrite(lockFD, $0, strlen($0), 0) }
     }
 
     private func listen() {
@@ -222,7 +237,7 @@ final class Daemon {
             guard let plan = r.plan, let terminal = r.terminal else { return fail("bad_request", "spawn needs a plan and a terminal") }
             let id: DaemonPaneID
             if let want = r.pane {
-                guard want > 0, want <= ids.last else { return fail("bad_request", "pane id \(want) wasn't allocated by this daemon") }
+                guard want > 0, want <= ids.current() else { return fail("bad_request", "pane id \(want) wasn't allocated by this daemon") }
                 guard panes[want] == nil, tombstones[want] == nil else { return fail("bad_request", "pane id \(want) is in use") }
                 id = want
             } else {
@@ -258,11 +273,12 @@ final class Daemon {
             return
 
         case .status:
-            reply.status = DaemonStatus(daemonPID: getpid(), protocolVersion: DaemonWire.protocolVersion,
-                                        vtVersion: vtBuildInfo(GHOSTTY_BUILD_INFO_VERSION_STRING),
+            reply.status = DaemonStatus(daemonPID: getpid(), protocolVersion: options.nativeVersion,
+                                        vtVersion: options.vtVersion,
                                         panes: panes.count, clients: clients.count, exitWithClient: options.exitWithClient,
-                                        signatureCheck: signature.description, lastPaneID: ids.last,
-                                        peerPID: c.peer.pid, peerIdentifier: c.peerIdentifier)
+                                        signatureCheck: signature.description, lastPaneID: ids.current(),
+                                        peerPID: c.peer.pid, peerIdentifier: c.peerIdentifier,
+                                        generation: options.generation.token)
 
         case .text:
             guard let id = r.pane, let p = panes[id] else { return fail("no_such_pane", "no pane \(r.pane ?? 0)") }
@@ -273,7 +289,7 @@ final class Daemon {
             if let e = tombstones[id] { return fail("exited", "pane \(id) exited", exit: e) }
             guard let p = panes[id] else { return fail("no_such_pane", "no pane \(id)") }
             if let t = r.theme { p.setTheme(t) }
-            attach(c, to: p, size: size, view: r.view, reply: &reply)
+            attach(c, to: p, size: size, view: r.view, format: r.format ?? .snapshot, reply: &reply)
             return
 
         case .resize:
@@ -296,20 +312,23 @@ final class Daemon {
         c.reply(reply)
     }
 
-    private func attach(_ c: ClientConnection, to p: Pane, size: DaemonGridSize, view: DaemonViewState?, reply: inout DaemonReply) {
+    private func attach(_ c: ClientConnection, to p: Pane, size: DaemonGridSize, view: DaemonViewState?,
+                        format: DaemonAttachFormat, reply: inout DaemonReply) {
         if let old = p.attached, old !== c {
             old.sendEvent(DaemonEventMessage(nonce: 0, type: .replaced))
             detach(old)
             old.closeAfterFlush()
         }
         if let view { p.setView(view) }
-        // Snapshot at the pane's current grid (#109): resize first, then encode.
+        // Snapshot at the pane's current grid (#109): resize first, then encode. Or, for a
+        // client of another generation, the screen as VT (#118).
         p.resize(size)
-        guard let snap = p.snapshot() else {
-            reply.error = DaemonError("internal", "the terminal can't be snapshotted right now")
+        guard let snap = format == .vt ? p.vtScreen() : p.snapshot() else {
+            reply.error = DaemonError("internal", "the terminal can't be \(format == .vt ? "formatted" : "snapshotted") right now")
             c.reply(reply)
             return
         }
+        if format == .vt { reply.format = .vt }
         p.attached = c
         c.pane = p
         reply.pane = p.id
@@ -323,7 +342,7 @@ final class Daemon {
             off += n
         }
         p.stateEvents().forEach { c.sendEvent($0) }
-        log("pane \(p.id): attached by \(c.client) (pid \(c.peer.pid)) at \(p.config.size), snapshot \(snap.count) bytes")
+        log("pane \(p.id): attached by \(c.client) (pid \(c.peer.pid)) at \(p.config.size), \(format == .vt ? "VT" : "snapshot") \(snap.count) bytes")
     }
 
     /// Kills a pane and forgets it.
@@ -410,21 +429,30 @@ final class Daemon {
 }
 
 /// The pane-id counter (#114): ids are durable, so a shell that survives app relaunches keeps
-/// its `DEALER_PANE_ID` and a new pane never reuses it. Only the counter is stored.
+/// its `DEALER_PANE_ID` and a new pane never reuses it. Only the counter is stored. Every
+/// generation's daemon in the directory shares it (#118), so an allocation takes `pane-ids.lock`
+/// and reads the file afresh: ids never collide between an old daemon and a new one.
 struct PaneIDStore {
     let path: String
-    private(set) var last: DaemonPaneID = 0
-    init(path: String) { self.path = path }
+    let lockPath: String
+    init(path: String, lockPath: String) {
+        self.path = path
+        self.lockPath = lockPath
+    }
 
-    mutating func load() {
-        if let s = try? String(contentsOfFile: path, encoding: .utf8),
-           let n = DaemonPaneID(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            last = n
-        }
+    /// The highest id handed out by any daemon in the directory.
+    func current() -> DaemonPaneID {
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        return DaemonPaneID(s.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     }
 
     /// Hands out `n` ids, persisting the counter first. nil when it can't be written.
-    mutating func allocate(_ n: Int) -> [DaemonPaneID]? {
+    func allocate(_ n: Int) -> [DaemonPaneID]? {
+        let lock = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { return nil }
+        defer { close(lock) }  // also releases the flock
+        while flock(lock, LOCK_EX) != 0 { guard errno == EINTR else { return nil } }
+        let last = current()
         let next = last + DaemonPaneID(n)
         let tmp = path + ".tmp"
         let fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o600)
@@ -433,7 +461,6 @@ struct PaneIDStore {
         let ok = line.withCString { write(fd, $0, strlen($0)) } == line.utf8.count && fsync(fd) == 0
         close(fd)
         guard ok, rename(tmp, path) == 0 else { unlink(tmp); return nil }
-        defer { last = next }
         return Array((last + 1)...next)
     }
 }

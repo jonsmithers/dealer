@@ -17,17 +17,24 @@ public final class DaemonConnection {
     private let timeout: TimeInterval
 
     /// Connects and handshakes. Throws `DaemonProtocolError.system` (ENOENT, ECONNREFUSED) when
-    /// no daemon listens there, and `.rejected` when it refuses this client.
-    public init(socket path: String, client: String, timeout: TimeInterval = 10) throws {
+    /// no daemon listens there, and `.rejected` when it refuses this client (`protocol`: no
+    /// version in common, #118). `versions`: what this client speaks (tests fake other builds).
+    public init(socket path: String, client: String, timeout: TimeInterval = 10,
+                versions: [UInt32] = DaemonWire.supportedVersions) throws {
         self.timeout = timeout
         fd = try DaemonSocket.connect(path: path)
         DaemonSocket.setTimeouts(fd, timeout)
         do {
-            try DaemonSocket.writeAll(fd, DaemonFrame.json(.hello, DaemonHello(client: client)).encoded())
+            try DaemonSocket.writeAll(fd, DaemonFrame.json(.hello, DaemonHello(client: client, versions: versions)).encoded())
             var d = DaemonFrameDecoder()
             let frame = try DaemonConnection.readFrame(fd, &d)
             switch frame.kind {
-            case .welcome: welcome = try frame.decode(DaemonWelcome.self)
+            case .welcome:
+                let w = try frame.decode(DaemonWelcome.self)
+                guard versions.contains(w.protocolVersion) else {
+                    throw DaemonProtocolError.malformed("the daemon chose protocol \(w.protocolVersion), not one of \(versions)")
+                }
+                welcome = w
             case .reject: throw DaemonProtocolError.rejected(try frame.decode(DaemonReject.self))
             default: throw DaemonProtocolError.malformed("expected WELCOME, got \(frame.kind)")
             }
@@ -96,9 +103,18 @@ public final class DaemonConnection {
     /// `DaemonError` "exited" (with `exit`) for a pane whose child is gone and that kept no screen.
     /// `view` and `theme`, when given, apply before the snapshot (a detached pane counts as
     /// unfocused and hidden, and keeps the theme it last had).
+    /// `format` `.vt` (#118) asks for the screen as VT sequences instead of a GHOSTSNP snapshot,
+    /// for a client whose Ghostty can't read this daemon's snapshots; `DaemonAttachment.format`
+    /// says what came. It throws when the daemon doesn't offer VT (`DaemonCapability.attachVT`).
     public func attach(pane: DaemonPaneID, size: DaemonGridSize, view: DaemonViewState? = nil,
-                       theme: DaemonTheme? = nil) throws -> DaemonAttachment {
-        let reply = try call(DaemonRequest(id: 0, op: .attach, pane: pane, size: size, theme: theme, view: view))
+                       theme: DaemonTheme? = nil, format: DaemonAttachFormat = .snapshot) throws -> DaemonAttachment {
+        if format == .vt && !welcome.has(DaemonCapability.attachVT) {
+            throw DaemonError("unsupported", "this daemon can't attach as VT")
+        }
+        let reply = try call(DaemonRequest(id: 0, op: .attach, pane: pane, size: size, theme: theme, view: view,
+                                           format: format == .snapshot ? nil : format))
+        let got = reply.format ?? .snapshot
+        guard got == format else { throw DaemonProtocolError.malformed("asked to attach as \(format), got \(got)") }
         let total = reply.snapshotBytes ?? 0
         var snapshot = Data(capacity: total)
         while snapshot.count < total {
@@ -108,7 +124,7 @@ public final class DaemonConnection {
         }
         guard snapshot.count == total else { throw DaemonProtocolError.malformed("snapshot is \(snapshot.count) bytes, expected \(total)") }
         let a = DaemonAttachment(fd: fd, decoder: decoder, nonce: nonce, pane: pane,
-                                 snapshot: snapshot, size: reply.size ?? size)
+                                 snapshot: snapshot, size: reply.size ?? size, format: got)
         fd = -1
         return a
     }
@@ -152,15 +168,20 @@ public final class DaemonConnection {
 /// follows waits in the socket until `start`.
 public final class DaemonAttachment {
     public let pane: DaemonPaneID
+    /// GHOSTSNP bytes, or with `format` `.vt` the screen as VT sequences to feed a fresh surface
+    /// before the stream's output.
     public let snapshot: Data
     /// The grid the snapshot was taken at.
     public let size: DaemonGridSize
+    public let format: DaemonAttachFormat
     let fd: Int32
     let decoder: DaemonFrameDecoder
     let nonce: UInt64
     private var started = false
 
-    init(fd: Int32, decoder: DaemonFrameDecoder, nonce: UInt64, pane: DaemonPaneID, snapshot: Data, size: DaemonGridSize) {
+    init(fd: Int32, decoder: DaemonFrameDecoder, nonce: UInt64, pane: DaemonPaneID, snapshot: Data, size: DaemonGridSize,
+         format: DaemonAttachFormat = .snapshot) {
+        self.format = format
         self.fd = fd
         self.decoder = decoder
         self.nonce = nonce
@@ -179,6 +200,12 @@ public final class DaemonAttachment {
         return DaemonPaneStream(fd: fd, decoder: decoder, nonce: nonce, pane: pane,
                                 queue: queue ?? DispatchQueue(label: "dealer.daemon.pane.\(pane)"), handler: handler)
     }
+}
+
+/// The two fields every EVENT has, read before the rest (#118).
+struct DaemonEventProbe: Decodable {
+    var nonce: UInt64
+    var type: String
 }
 
 public enum DaemonPaneEvent: Sendable, Equatable {
@@ -384,8 +411,12 @@ public final class DaemonPaneStream: @unchecked Sendable {
                 case .output:
                     deliverOutput(f.payload)
                 case .event:
+                    // An event type from a newer daemon is skipped (#118, frozen), after the
+                    // nonce check: only the type may be unknown.
+                    let probe = try f.decode(DaemonEventProbe.self)
+                    guard probe.nonce == nonce else { throw DaemonProtocolError.malformed("event with a foreign nonce") }
+                    guard DaemonEventMessage.Kind(rawValue: probe.type) != nil else { continue }
                     let m = try f.decode(DaemonEventMessage.self)
-                    guard m.nonce == nonce else { throw DaemonProtocolError.malformed("event with a foreign nonce") }
                     if let e = DaemonPaneStream.event(m) { queue.async { [handler] in handler.event(e) } }
                 case .reply:
                     continue  // only id-0 requests go out on a stream; a reply here is an error report

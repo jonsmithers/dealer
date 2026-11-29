@@ -7,9 +7,15 @@ import Darwin
 import Foundation
 
 public enum DaemonWire {
-    /// Bumped on any incompatible change. The HELLO carries it; a daemon that doesn't speak it
-    /// answers REJECT `protocol` with the versions it does speak.
+    /// This build's native protocol version, part of its daemon generation (#118). Bumped only
+    /// for an incompatible change: new optional JSON fields, ops, event types and capabilities
+    /// are additive and don't bump it (docs/daemon-protocol.md, "Stability").
     public static let protocolVersion: UInt32 = 1
+    /// Every version this build speaks, as a client and as a daemon, native first. The HELLO
+    /// lists them; the daemon picks the highest it shares and says so in the WELCOME, or answers
+    /// REJECT `protocol` with its own list. On a bump, keep the old version here (and working)
+    /// for as long as daemons of the old one may still hold panes, so the new app can reach them.
+    public static let supportedVersions: [UInt32] = [protocolVersion]
     /// The first field of a HELLO, so a stray client is told apart from an old Dealer.
     public static let magic = "dealer-daemon"
     /// Frame header: payload length (u32, little-endian), then the kind (u8).
@@ -118,12 +124,22 @@ public struct DaemonFrameDecoder: Sendable {
         let len = Int(buffer[base]) | Int(buffer[base + 1]) << 8 | Int(buffer[base + 2]) << 16 | Int(buffer[base + 3]) << 24
         guard len <= DaemonWire.maxPayload else { throw DaemonProtocolError.tooLarge(len) }
         let raw = buffer[base + 4]
-        guard let kind = DaemonFrameKind(rawValue: raw) else { throw DaemonProtocolError.unknownKind(raw) }
         guard buffer.count - start >= DaemonWire.headerSize + len else { compact(); return nil }
+        guard let kind = DaemonFrameKind(rawValue: raw) else {
+            // A kind from a newer build (#118, frozen): skipped whole, so the framing holds. A
+            // peer sends a new kind only when the other side advertised it, so this is a
+            // safety net, not a negotiation.
+            start += DaemonWire.headerSize + len
+            skippedUnknown += 1
+            return try next()
+        }
         let body = buffer.subdata(in: (base + DaemonWire.headerSize)..<(base + DaemonWire.headerSize + len))
         start += DaemonWire.headerSize + len
         return DaemonFrame(kind, body)
     }
+
+    /// Frames of unknown kinds skipped so far (tests).
+    public private(set) var skippedUnknown = 0
 
     private mutating func compact() {
         if start > 0 && (start > 1 << 20 || start == buffer.count) {

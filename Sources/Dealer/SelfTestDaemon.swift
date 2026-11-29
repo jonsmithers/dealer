@@ -8,10 +8,17 @@ import DealerDaemonProtocol
 /// through `dealer-daemon decode-snapshot`. Every daemon a step starts is reaped (or killed by
 /// pid) before the section ends, and `--exit-with-client` takes its shells with it.
 final class DaemonHarness {
-    let paths = DaemonPaths.temporary()
+    let paths = DaemonPaths.temporary(generation: DaemonHarness.generation)
     let pid: pid_t
     let control: DaemonConnection
     var exited = false
+
+    /// The generation of the `dealer-daemon` next to the app (#118), which names its socket: its
+    /// libghostty-vt version and this build's protocol.
+    static let generation: DaemonGeneration = {
+        let v = (try? GhosttyVersion.daemonVtVersion().get()) ?? ""
+        return DaemonGeneration(protocolVersion: DaemonWire.protocolVersion, versionString: v)
+    }()
 
     static var executable: String? {
         guard let exe = Bundle.main.executableURL else { return nil }
@@ -393,7 +400,7 @@ extension TerminalWindowController {
 
         t.step("daemon: pane ids are durable across daemon restarts (only the counter is stored)", nil, {
             guard let exe = DaemonHarness.executable else { return "no daemon binary" }
-            let paths = DaemonPaths.temporary(tag: "ids")
+            let paths = DaemonPaths.temporary(tag: "ids", generation: DaemonHarness.generation)
             defer { try? FileManager.default.removeItem(atPath: paths.directory) }
             func run() throws -> [DaemonPaneID] {
                 var pid: pid_t = 0
@@ -411,7 +418,7 @@ extension TerminalWindowController {
                 return [a == [1, 2, 3] ? nil : "first run got \(a)",
                         b == [4, 5, 6] ? nil : "after a restart got \(b)",
                         stored == "6" ? nil : "pane-ids holds \(stored ?? "nothing")",
-                        files == ["daemon.lock", "pane-ids"] ? nil : "the directory holds \(files)"].compactMap { $0 }.first
+                        files == [paths.generation.fileStem + ".lock", "pane-ids", "pane-ids.lock"] ? nil : "the directory holds \(files)"].compactMap { $0 }.first
             } catch { return "\(error)" }
         }) {}
 
@@ -439,7 +446,7 @@ extension TerminalWindowController {
 
         t.step("daemon: one daemon per directory (a second exits at once); without --exit-with-client an idle one exits by itself", nil, {
             guard let exe = DaemonHarness.executable else { return "no daemon binary" }
-            let paths = DaemonPaths.temporary(tag: "idle")
+            let paths = DaemonPaths.temporary(tag: "idle", generation: DaemonHarness.generation)
             defer { try? FileManager.default.removeItem(atPath: paths.directory) }
             var first: pid_t = 0, st: Int32 = 0
             func reaped(_ pid: pid_t, _ timeout: TimeInterval) -> Bool {

@@ -167,21 +167,42 @@ final class ClientConnection {
                 reject(DaemonReject(reason: "magic", message: "not a dealer-daemon client"))
                 return
             }
-            guard h.protocolVersion == DaemonWire.protocolVersion else {
-                reject(DaemonReject(reason: "protocol", message: "this daemon speaks protocol \(DaemonWire.protocolVersion), not \(h.protocolVersion)",
-                                    supportedVersions: [DaemonWire.protocolVersion]))
+            // The highest version both speak (#118). None: a clean REJECT, never a guess.
+            let mine = daemon.options.versions
+            guard let chosen = h.offered.filter(mine.contains).max() else {
+                reject(DaemonReject(reason: "protocol",
+                                    message: "this daemon speaks protocol \(mine.map(String.init).joined(separator: ", ")), not \(h.offered.map(String.init).joined(separator: ", "))",
+                                    supportedVersions: mine))
                 return
             }
             client = String(h.client.prefix(64))
             helloDone = true
-            send(.json(.welcome, DaemonWelcome(protocolVersion: DaemonWire.protocolVersion, nonce: nonce, daemonPID: getpid(),
-                                               vtVersion: vtBuildInfo(GHOSTTY_BUILD_INFO_VERSION_STRING),
-                                               signatureCheck: daemon.signature.description)))
+            send(.json(.welcome, DaemonWelcome(protocolVersion: chosen, nonce: nonce, daemonPID: getpid(),
+                                               vtVersion: daemon.options.vtVersion,
+                                               signatureCheck: daemon.signature.description,
+                                               generation: daemon.options.generation.token,
+                                               nativeProtocolVersion: daemon.options.nativeVersion,
+                                               capabilities: [DaemonCapability.attachVT])))
             return
         }
         switch f.kind {
         case .request:
-            daemon.handle(try f.decode(DaemonRequest.self), from: self)
+            // An op from a newer client gets `unknown_op` and the connection stays (#118, frozen);
+            // a request that doesn't decode gets `bad_request`.
+            guard let probe = try? f.decode(RequestProbe.self) else { throw DaemonProtocolError.malformed("a REQUEST without an id and op") }
+            guard DaemonOp(rawValue: probe.op) != nil else {
+                var r = DaemonReply(id: probe.id)
+                r.error = DaemonError("unknown_op", "this daemon has no op \"\(probe.op.prefix(64))\"")
+                reply(r)
+                return
+            }
+            guard let req = try? f.decode(DaemonRequest.self) else {
+                var r = DaemonReply(id: probe.id)
+                r.error = DaemonError("bad_request", "\(probe.op) request doesn't decode")
+                reply(r)
+                return
+            }
+            daemon.handle(req, from: self)
         case .input:
             guard let pane else { throw DaemonProtocolError.malformed("INPUT on a connection that isn't attached") }
             pane.writeToPty(f.payload)
@@ -209,3 +230,8 @@ final class ClientConnection {
     }
 }
 
+/// What every REQUEST has, read first so an unknown op can be answered (#118).
+private struct RequestProbe: Decodable {
+    var id: UInt32
+    var op: String
+}

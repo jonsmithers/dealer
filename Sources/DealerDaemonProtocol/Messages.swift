@@ -1,6 +1,7 @@
 // The JSON bodies of DealerDaemonProtocol's frames (#114). docs/daemon-protocol.md lists them.
 // New optional fields are compatible both ways (JSONDecoder ignores unknown keys and leaves a
-// missing optional nil); anything else bumps `DaemonWire.protocolVersion`.
+// missing optional nil). New ops, event types and capabilities are additive too: receivers skip
+// what they don't know (#118, docs "Stability"). Anything else bumps `DaemonWire.protocolVersion`.
 
 import Foundation
 
@@ -8,38 +9,79 @@ public typealias DaemonPaneID = UInt64
 
 // MARK: - Handshake
 
+/// The client's first frame. **Frozen layout** (#118): `magic` and `protocolVersion` stay as they
+/// are in every future build, so any daemon can tell an old Dealer from a stray client and answer
+/// it cleanly. Newer fields are optional.
 public struct DaemonHello: Codable, Sendable {
     public var magic: String
+    /// The client's native (highest) version. A pre-#118 daemon reads only this.
     public var protocolVersion: UInt32
     /// Who is calling, for the daemon's log: "Dealer", "dealer", "selftest".
     public var client: String
-    public init(client: String) {
+    /// Every version the client speaks (#118), native first; nil means `[protocolVersion]`.
+    public var protocolVersions: [UInt32]?
+    public init(client: String, versions: [UInt32] = DaemonWire.supportedVersions) {
         magic = DaemonWire.magic
-        protocolVersion = DaemonWire.protocolVersion
+        protocolVersion = versions.max() ?? DaemonWire.protocolVersion
+        protocolVersions = versions
         self.client = client
     }
+
+    /// The versions to pick from: `protocolVersions`, or the lone `protocolVersion`.
+    public var offered: [UInt32] { protocolVersions.flatMap { $0.isEmpty ? nil : $0 } ?? [protocolVersion] }
 }
 
+/// What a daemon can do beyond protocol 1's base (#118). Advertised in WELCOME `capabilities`; a
+/// client uses a feature (or sends a new frame kind) only when the daemon listed it.
+public enum DaemonCapability {
+    /// `attach` with `format: "vt"` (`DaemonAttachFormat.vt`). Every daemon from #118 on has it.
+    public static let attachVT = "attach.vt"
+}
+
+/// The daemon's answer to a HELLO. **Frozen layout** (#118): `protocolVersion` (the version this
+/// connection speaks from now on), `nonce`, `daemonPID` and `vtVersion` stay in every future
+/// build. Newer fields are optional.
 public struct DaemonWelcome: Codable, Sendable {
+    /// The version chosen for this connection: the highest both sides speak.
     public var protocolVersion: UInt32
     /// Random per connection, never zero. Every EVENT frame on this connection carries it.
     public var nonce: UInt64
     public var daemonPID: Int32
-    /// libghostty-vt's version string, `0.1.0-<marker>+<commit>` (#112).
+    /// libghostty-vt's version string, `0.1.0-<marker>+<commit>` (#112). With the daemon's
+    /// native protocol version it gives its generation (`generation(nativeVersion:)`).
     public var vtVersion: String
     /// Whether peers' code signatures are checked: "enforced", or "off" with why.
     public var signatureCheck: String
-    public init(protocolVersion: UInt32, nonce: UInt64, daemonPID: Int32, vtVersion: String, signatureCheck: String) {
+    /// The daemon's generation token, `p1-83fb95624b04-dealer.2` (#118). For display: clients
+    /// derive the generation from `nativeProtocolVersion` and `vtVersion`.
+    public var generation: String?
+    /// The daemon's own native version, when it differs from the chosen `protocolVersion` (#118).
+    public var nativeProtocolVersion: UInt32?
+    /// `DaemonCapability` names (#118).
+    public var capabilities: [String]?
+    public init(protocolVersion: UInt32, nonce: UInt64, daemonPID: Int32, vtVersion: String, signatureCheck: String,
+                generation: String? = nil, nativeProtocolVersion: UInt32? = nil, capabilities: [String]? = nil) {
         self.protocolVersion = protocolVersion
         self.nonce = nonce
         self.daemonPID = daemonPID
         self.vtVersion = vtVersion
         self.signatureCheck = signatureCheck
+        self.generation = generation
+        self.nativeProtocolVersion = nativeProtocolVersion
+        self.capabilities = capabilities
     }
+
+    /// The daemon's generation, from what every daemon sends.
+    public var daemonGeneration: DaemonGeneration {
+        DaemonGeneration(protocolVersion: nativeProtocolVersion ?? protocolVersion, versionString: vtVersion)
+    }
+
+    public func has(_ capability: String) -> Bool { capabilities?.contains(capability) == true }
 }
 
 public struct DaemonReject: Codable, Sendable, Error {
-    /// "protocol" (unsupported version), "magic", "peer" (uid or signature check), "handshake".
+    /// "protocol" (no version in common; `supportedVersions` lists the daemon's), "magic",
+    /// "peer" (uid or signature check), "handshake". **Frozen** (#118), with the frame kind.
     public var reason: String
     public var message: String
     public var supportedVersions: [UInt32]?
@@ -229,9 +271,13 @@ public struct DaemonRequest: Codable, Sendable {
     public var size: DaemonGridSize?
     public var theme: DaemonTheme?
     public var view: DaemonViewState?
+    /// attach: how to send the screen (#118); nil is `snapshot`.
+    public var format: DaemonAttachFormat?
     public init(id: UInt32, op: DaemonOp, pane: DaemonPaneID? = nil, count: Int? = nil,
                 plan: DaemonLaunchPlan? = nil, terminal: DaemonTerminalConfig? = nil,
-                size: DaemonGridSize? = nil, theme: DaemonTheme? = nil, view: DaemonViewState? = nil) {
+                size: DaemonGridSize? = nil, theme: DaemonTheme? = nil, view: DaemonViewState? = nil,
+                format: DaemonAttachFormat? = nil) {
+        self.format = format
         self.id = id
         self.op = op
         self.pane = pane
@@ -270,6 +316,9 @@ public struct DaemonReply: Codable, Sendable {
     public var snapshotBytes: Int?
     /// attach: the grid the snapshot was taken at.
     public var size: DaemonGridSize?
+    /// attach: what the SNAPSHOT bytes are (#118). nil means GHOSTSNP, so a client that asked for
+    /// VT from a daemon that ignored `format` can tell.
+    public var format: DaemonAttachFormat?
     public init(id: UInt32) { self.id = id }
 }
 
@@ -380,8 +429,12 @@ public struct DaemonStatus: Codable, Sendable {
     /// signature could be read, its signing identifier.
     public var peerPID: Int32
     public var peerIdentifier: String?
+    /// The daemon's generation token (#118), as in WELCOME.
+    public var generation: String?
     public init(daemonPID: Int32, protocolVersion: UInt32, vtVersion: String, panes: Int, clients: Int, exitWithClient: Bool,
-                signatureCheck: String, lastPaneID: DaemonPaneID, peerPID: Int32, peerIdentifier: String?) {
+                signatureCheck: String, lastPaneID: DaemonPaneID, peerPID: Int32, peerIdentifier: String?,
+                generation: String? = nil) {
+        self.generation = generation
         self.daemonPID = daemonPID
         self.protocolVersion = protocolVersion
         self.vtVersion = vtVersion
