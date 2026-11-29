@@ -65,7 +65,7 @@ extension TerminalWindowController {
             let paths = pp.paths.with(gen)
             guard let pid = try? DaemonLauncher.spawn(executable: pp.executable, paths: paths,
                                                       extraArguments: extra + ["--idle-exit", "20"],
-                                                      logPath: pp.directory + ".\(gen.fileStem).log") else { return nil }
+                                                      logPath: dir + "/\(gen.fileStem).log") else { return nil }
             spawned.append(pid)
             var c: DaemonConnection?
             _ = SelfTest.waitUntil(timeout: 10) { c = try? DaemonConnection(socket: paths.socket, client: "selftest"); return c != nil }
