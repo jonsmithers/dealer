@@ -70,11 +70,17 @@ The bundled plugin records each pane's Claude Code session, and session restore 
 `claude --resume` into the restored pane's shell. See [Session restore](#session-restore).
 </details>
 
+<details>
+<summary><b>7. Programs keep running when you quit</b> (opt-in): quit Dealer with a build, a server or an agent running, and the next launch reattaches it, screen and scrollback included</summary>
+
+Turn on `keep_panes_running` under `[sessions]` in settings.toml. See
+[Persistent panes](#persistent-panes).
+</details>
+
 Demo videos (the tour and the layout demo) are recorded with `scripts/record-demo.sh`.
 
-> [!CAUTION]
-> **Abandoned.** The author has abandoned Dealer for the [Rex](https://www.superlogical.com/)
-> terminal. Expect no further updates.
+> [!NOTE]
+> **Maintained.** Dealer is under active development again.
 
 > [!WARNING]
 > **Unstable.** Updates may change any aspect of dealer without notice or migration.
@@ -618,7 +624,8 @@ normal: each pane's renderer takes tens of MB, even in a background tab.
 
 Quitting saves the full window → deck → tab → pane tree (sizes, working directories,
 tab names, focus) to `~/Library/Application Support/Dealer/session.json`; the next launch
-restores it. Closing the last window by hand starts fresh next time.
+restores it. Closing the last window by hand starts fresh next time. With
+[persistent panes](#persistent-panes), the programs themselves come back too.
 
 **Claude Code sessions come back too** (#93). A pane that was running `claude` when you quit gets
 `claude --resume <its session>` typed into its shell at the next launch, so the conversation is
@@ -628,6 +635,50 @@ switch it) and `SessionEnd` forgets it, so a pane where you quit Claude stays a 
 Attention marks aren't restored. The executable is your agent command's first word when it's
 `claude` (`[agent] command`), otherwise nothing is resumed; a session whose transcript is gone is
 skipped. Turn it off with `restore_sessions = false` under `[agent]`.
+
+## Persistent panes
+
+Off by default. Turn it on in `~/.config/dealer/settings.toml`:
+
+```toml
+[sessions]
+keep_panes_running = true
+```
+
+From then on, each new pane's program runs in **`dealer-daemon`**, a helper Dealer starts the
+first time it needs it and that keeps running after Dealer quits. Quit Dealer (⌘Q) and your shells,
+builds, servers and agents go on. The next launch puts every pane back where it was, attached to
+the same program, with its screen and scrollback. `echo $DEALER_PANE_ID` is the same as before.
+
+- **Quitting leaves programs running; closing ends them.** ⌘Q doesn't ask about busy persistent
+  panes, since nothing is lost. Closing a pane, tab, workspace or window kills its programs, and asks
+  first, as always.
+- **What happened while Dealer was closed shows when you reopen it.** Claude Code's hooks and
+  `dealer run` jobs still report while it's closed (their pane's daemon keeps the reports in
+  memory), and bells, notifications and progress are noted too. Reopening shows them as the usual
+  marks; a job that succeeded meanwhile closes its pane. There are no macOS notifications while
+  Dealer is closed. Details: [docs/cli.md](docs/cli.md#while-dealer-is-closed).
+- **Updates keep them too.** Panes started by an older Dealer build keep running in that build's
+  daemon and reattach after the update; new panes go to the new build's daemon, and the old one
+  exits after its last pane.
+- **Panes come back lazily.** At launch, only the panes you see attach. A pane in another workspace
+  or a background tab waits, showing its title, directory and marks from the daemon, and attaches
+  the moment you show it. A relaunch with many panes stays quick and light.
+- **Panes nobody restored** (after a crash, say) open in a **Recovered** workspace. Session
+  autosave keeps that rare: with persistent panes, `session.json` is also written 2 s after layout
+  changes, not only on quit.
+- **A restart of the Mac ends the programs.** Their panes come back as fresh shells in their
+  saved directories, with the Claude Code resume above, as without the setting.
+- **The setting applies to new panes.** Panes already open stay as they are, either way.
+- If the daemon can't be started or reached, Dealer says so in a banner and new panes are ordinary
+  ones until the next launch.
+
+`dealer daemon status` shows whether the daemon runs and how many panes it holds, `dealer daemon
+list` lists them, and `dealer daemon stop` ends it, killing every persistent pane's program
+(it asks first; `--yes` for scripts). See [docs/cli.md](docs/cli.md#persistent-panes-dealer-daemon).
+The daemon lives in `~/Library/Application Support/Dealer/daemon/`, listens only on a Unix socket
+there (never the network), and accepts only your user's connections. It keeps terminal contents
+in memory only, never on disk. The wire protocol is in [docs/daemon-protocol.md](docs/daemon-protocol.md).
 
 ## Self-test
 

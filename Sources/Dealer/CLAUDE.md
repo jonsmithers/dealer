@@ -169,11 +169,37 @@
   `sweepSoon` (after `finishChange`) catches any other path. `applicationShouldTerminate` sets
   `quitting` once ⌘Q is decided, so nothing kills after it; daemon panes don't count for ⌘Q's question.
 - **Restore:** `prepareRestore` (connects; spawns only with the setting on), then
-  `PaneSnapshot.daemonPane` → `restore` (attach at the daemon's size), else a fresh shell with the
-  #93 resume; `orphans()` → `adoptRecovered` ("Recovered" workspace). An attached-elsewhere pane is
+  `PaneSnapshot.daemonPane` → `restore` (a deferred session, see lazy attach), else a fresh shell
+  with the #93 resume; `orphans()` → `adoptRecovered` ("Recovered" workspace). An attached-elsewhere pane is
   never taken. `SessionAutosave` saves session.json 2 s after structural changes while daemon panes
   exist or the setting is on (never in self-test mode).
 - **Generations (#118):** `paths` is the app's own generation; `prepareRestore` also lists older generations' daemons (`others`, closed in `orphans()` so they can exit), and each session keeps its `DaemonEndpoint` (generation, snapshot or VT) for resync and kill. New panes only ever go to `paths`. A VT session starts its stream after the surface's coalesced resize (`startVT`).
+- **Lazy attach (#117).** `restore` (and so `orphans`) never attaches: it makes a *deferred*
+  session (`DaemonPaneSession(id:waitAfterCommand:deferred:daemon:)`, `state == .deferred`, the
+  `list` row in `info`), and `makePane` gives its pane a placeholder `SurfaceView`
+  (`isPlaceholder`, no ghostty surface). The first `setVisible(true)` (the layout, after sizing)
+  calls `onFirstShow` → `wake()`, synchronously: attach at the daemon's grid, `attachDeferred(io)`
+  (the same view gets the surface, as a resync does), then `bind` again, which starts the stream.
+  So panes on screen attach in the restored window's first layout and hidden ones (other
+  workspaces, background tabs, Recovered) wait. Every stream still starts in `bind`, and with it
+  `replayAway` (#116; keep that call next to every first `start()`): a deferred session's first
+  `bind` only links the pane and shows the placeholder. The session keeps its `DaemonEndpoint`
+  (#118), so `wake`, `cachedList` and `killDetached` reach an older generation's daemon, and a VT
+  endpoint goes through `startVT` as usual. A placeholder whose `info.pending` > 0 (journal
+  waiting) wakes right away, still hidden, so the replay sets its marks.
+- **A placeholder answers from the daemon.** Title and cwd from `info` at `bind`, its OSC 9;4 and
+  7501 records through the usual stores (`applyMarks`, async, once the pane is in a window).
+  `needsConfirmQuit` is `exit == nil && !atPrompt` from `currentInfo` (a `cachedList` at most
+  0.5 s old), so close questions work. Read process info with `surface.foregroundPID` /
+  `surface.ttyName`, never raw `ghostty_surface_foreground_pid`/`_tty_name` (nil surface). Code
+  that needs the terminal itself takes `surface.liveSurface`, which attaches a placeholder first
+  (`send-text`, `read`, `run`; `readText` does too). Don't call it in loops over panes.
+- A wake that fails leaves the placeholder with a dimmed message (`showPlaceholderMessage`: the
+  program ended while out of view, or the daemon is unreachable), `state = .lost`, `exited`, so
+  closing it doesn't ask. Theme pushes skip deferred sessions (the attach carries the theme).
+- The app reaps a daemon it spawned (`reapWhenDone`, normal launches; `stopForTest` in self-test),
+  so an idle exit or `dealer daemon stop` leaves no zombie.
+- Tests: `SelfTestLazyAttach.swift` (`DEALER_SELFTEST_ONLY='lazy attach:'`, ~15 s, own daemon).
 - **Fallback:** a daemon that can't be started or reached sets `problem` for the launch: local
   panes, and `PersistentPanesBannerView` (dismissible) under the Ghostty banner.
 - Self-test and demo mode use `DaemonPaths.temporary()` and `--exit-with-client`; a normal launch

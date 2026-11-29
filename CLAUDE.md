@@ -124,6 +124,76 @@ The GitHub repo is `jonsmithers/dealer`.
 - Any normal launch, bundled or not, restores and overwrites the user's session (see below).
   To poke at the UI safely, run `DEALER_SELFTEST=1 .build/debug/Dealer`.
 
+## Persistent panes (dealer-daemon)
+
+Opt-in, `[sessions] keep_panes_running` (#107; on by default is #119, the user's call). Quitting
+(⌘Q) detaches: the programs keep running. Closing a pane, tab, workspace or window kills them,
+with the usual close questions. A reboot ends them; their panes come back as fresh shells.
+Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes"; the wire format:
+`docs/daemon-protocol.md`.
+
+- **Architecture.** `dealer-daemon` (Sources/DealerDaemon, links libghostty-vt) owns each pane's
+  pty and child, and a headless Ghostty terminal it feeds as output arrives, attached or not; it
+  answers the program's terminal queries itself. The app's surface for such a pane is a *remote*
+  surface (runtime patch `dealer.2`, `RemoteSurfaceIO`): no pty, raw output in, input and resizes
+  out. Attaching = a GHOSTSNP snapshot (the surface is created from it, #109), then raw output and
+  events, on one Unix-socket connection per pane, plus one control connection
+  (`DealerDaemonProtocol`, shared by both binaries). The app spawns the daemon on demand in its
+  own session (not a LaunchAgent) and reaps it if it exits first. No network port, ever.
+- **Generations (#118):** one daemon per (protocol version, Ghostty commit, runtime marker), token
+  `p1-83fb95624b04-dealer.2` (`dealer-daemon generation` prints it), all in one directory:
+  `daemon-<10 hex of sha256(token)>.sock/.lock` (the lock holds token + pid), one shared
+  `pane-ids` counter under `pane-ids.lock`. They talk at the highest shared protocol (else REJECT
+  `protocol`); snapshots only between the same commit + marker (`readsSnapshots`), else `attach`
+  with `format: "vt"` (libghostty-vt's VT formatter). New panes only go to the app's own
+  generation; an old daemon exits after its last pane. **Frozen** ("Stability" in the protocol
+  doc): HELLO/WELCOME/REJECT, skipping unknown frame kinds and EVENT types, `unknown_op`, the file
+  naming, protocol 1's VT attach. Additive changes never bump the version; opt-in features go in
+  WELCOME `capabilities`. **Never add a second pin to test it:** pose as another build with the
+  daemon's `--test-version-string`/`--test-protocol-versions` and the app's
+  `PersistentPanes.versions`/`versionString`.
+- **While Dealer is closed (#116):** `dealer notify`, `agent-session` and `job-done` from a daemon
+  pane (no `-t`) go to the pane's daemon when the app's socket doesn't answer (`CLIFallback`, via
+  the pane's `DEALER_DAEMON_SOCKET`), kept in daemon memory (`journal` op), and replayed on attach
+  by `AwayReplay` through `ControlHandler.handle`. The daemon also counts bells and keeps OSC
+  9/777 texts; the attach reply's `away` carries them with the current 9;4 progress and 7501
+  records. The CLI never starts a daemon and never sends input, spawn or attach. No macOS
+  notification for replayed events (`AwayReplay.active`); the notification log has them as
+  `away:` events. Daemon job panes keep their `dealer run` job in session.json (`PaneSnapshot.job`):
+  one that succeeded while closed closes on attach, a failed one stays failed.
+- **Lazy attach (#117):** after a relaunch only the panes on screen attach; hidden ones (other
+  workspaces, background tabs, Recovered) are placeholders with no ghostty surface until first
+  shown, answering title, cwd, marks, busy and process info from the daemon's `list`. A hidden
+  pane with journal entries waiting (`DaemonPaneInfo.pending`) attaches at once, still hidden, so
+  its marks show. Measured on #117 (20 panes, 10 hidden, 30k lines of scrollback each): the app
+  at 182 MB lazy vs 200 MB eager, the daemon at 14 MB (it compresses idle scrollback).
+- **Terminal contents and plans' environments never go to disk or a log** (the daemon's log is
+  lifecycle lines only; the journal is memory only). `dealer diagnose` reports counts, never titles,
+  cwds or env.
+- **Debugging recipe, on your own instances only:**
+  - A normal launch with the setting on starts or joins the user's real daemon. Use temp
+    `DEALER_DAEMON_DIR`, `DEALER_SESSION_FILE` and `XDG_CONFIG_HOME` (with
+    `[sessions]\nkeep_panes_running = true` in its `dealer/settings.toml`), and always point the
+    CLI at your instance's own socket (`DEALER_SOCKET`, found with `lsof -a -p <pid> -U`).
+    `scripts/test-persist-relaunch.sh` does all that for a real ⌘Q-path quit and relaunch (~20 s;
+    it removes the default `dealer.sock` it may have taken when no Dealer of the user's was running).
+  - The daemon outlives the app by design. Find yours with `lsof -t "$DIR"/daemon-*.lock` (or
+    `DEALER_DAEMON_DIR="$DIR" dealer daemon status`) and kill it by that pid; SIGTERM ends it and
+    its panes' shells. Check `ps -p` afterwards.
+  - **`dealer daemon stop` only with `DEALER_DAEMON_DIR` set to a temp dir**: without it, it stops
+    the user's daemon and kills every persistent pane of theirs.
+  - `DEALER_DAEMON_SOCKET` is per pane (daemon plans only; the app unsets it at launch), so a
+    Dealer started from a daemon pane can't journal into the user's daemon. To test the CLI
+    fallback by hand, set it to your temp daemon's socket.
+  - For protocol work, run `.build/debug/dealer-daemon serve --dir <tmp>/d --idle-exit 60` yourself.
+    Self-test daemons use `DaemonPaths.temporary()` and `--exit-with-client` (closing the
+    connection ends the daemon and its shells; reap it, it's your child);
+    `DEALER_SELFTEST_DAEMON_DEBUG=1` keeps their logs in `$TMPDIR` and prints query replies.
+  - Typing reaches a daemon pane through the surface's termio thread: a `detachAll` right after
+    `perform("text:…")` can drop it. Tests wait for the daemon's text first.
+  - Sections: `daemon:` (~2 s), `persist:` (~15 s), `away:` (~25 s), `generations:`,
+    `lazy attach:` (~15 s), `cli: daemon`. Each starts and stops its own daemon.
+
 ## Verifying changes
 
 - Run `swift build && DEALER_SELFTEST=quit .build/debug/Dealer`. It replays the design walkthrough
@@ -148,20 +218,9 @@ The GitHub repo is `jonsmithers/dealer`.
   **Before you stop, kill every Dealer you started**, including after an interrupted or timed-out
   run (a hung self-test keeps its shells and GPU memory). Keep the PIDs somewhere you can find
   them again, and check `ps -p <pid>` for each.
-- **dealer-daemon (#114, `docs/daemon-protocol.md`):** never start, connect to or kill the user's
-  real daemon (`~/Library/Application Support/Dealer/daemon`). Tests use `DaemonPaths.temporary()`
-  and `--exit-with-client`, so closing the connection ends the daemon and its shells; reap it
-  (it's your child) and kill it by pid if it hangs. Its log holds lifecycle lines only: never log
-  terminal contents or a launch plan's environment (the user's secrets), and never write either to
-  disk. `DEALER_SELFTEST_ONLY=daemon:` runs the section (~2 s, self-contained);
-  `DEALER_SELFTEST_DAEMON_DEBUG=1` keeps the daemons' logs in `$TMPDIR` and prints the query replies.
-- **Persistent panes (#115, `[sessions] keep_panes_running`):** a normal launch with the setting on
-  starts or joins the user's real daemon, so test normal launches only with a temp
-  `DEALER_DAEMON_DIR` (plus temp `DEALER_SESSION_FILE` and `XDG_CONFIG_HOME`), and kill the daemon
-  you started by pid (it outlives the app by design). `scripts/test-persist-relaunch.sh` does all
-  that (~20 s; it quits through `NSRunningApplication.terminate`, i.e. `applicationShouldTerminate`,
-  and removes the default `dealer.sock` it may have taken when no Dealer of the user's was running). Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes".
-- **Daemon generations (#118, docs/daemon-protocol.md "Generations"):** one daemon per (protocol, Ghostty commit, marker) in the one directory (`daemon-<hash>.sock/.lock`, shared `pane-ids`); old daemons' panes attach with snapshots only at the same commit+marker, else as VT. Test "old builds" with the daemon's `--test-version-string`/`--test-protocol-versions` and `PersistentPanes.versions`, never a second pin; `DEALER_SELFTEST_ONLY=generations:`. The frozen handshake/receive rules ("Stability") bind every protocol change.
+- **Persistent panes and dealer-daemon:** never start, connect to, stop or kill the user's real
+  daemon, and never measure it. Tests and normal launches use temp directories; see
+  [Persistent panes](#persistent-panes-dealer-daemon) below for the recipe.
 - **Real Claude Code runs:** never against the user's `~/.claude`. Set `CLAUDE_CONFIG_DIR` to a
   scratch directory; auth still works, and transcripts land there instead of
   `~/.claude/projects`. Pre-set `hasCompletedOnboarding` and the project's
