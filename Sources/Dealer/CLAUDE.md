@@ -173,6 +173,7 @@
   #93 resume; `orphans()` → `adoptRecovered` ("Recovered" workspace). An attached-elsewhere pane is
   never taken. `SessionAutosave` saves session.json 2 s after structural changes while daemon panes
   exist or the setting is on (never in self-test mode).
+- **Generations (#118):** `paths` is the app's own generation; `prepareRestore` also lists older generations' daemons (`others`, closed in `orphans()` so they can exit), and each session keeps its `DaemonEndpoint` (generation, snapshot or VT) for resync and kill. New panes only ever go to `paths`. A VT session starts its stream after the surface's coalesced resize (`startVT`).
 - **Fallback:** a daemon that can't be started or reached sets `problem` for the launch: local
   panes, and `PersistentPanesBannerView` (dismissible) under the Ghostty banner.
 - Self-test and demo mode use `DaemonPaths.temporary()` and `--exit-with-client`; a normal launch

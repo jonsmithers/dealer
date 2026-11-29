@@ -9,7 +9,8 @@ bytes, so it renders, selects, searches and scrolls as a normal pane does.
 - Daemon: `Sources/DealerDaemon` (Foundation, Security and GhosttyVt; never AppKit, Metal or GhosttyKit).
 - Wire format and the Swift client: `Sources/DealerDaemonProtocol` (Foundation only; the app and
   the daemon both link it, so it imports neither Ghostty module).
-- Tests: `Sources/Dealer/SelfTestDaemon.swift`, `DEALER_SELFTEST_ONLY=daemon:`.
+- Tests: `Sources/Dealer/SelfTestDaemon.swift`, `DEALER_SELFTEST_ONLY=daemon:`; generations
+  (#118) in `SelfTestGenerations.swift`, `DEALER_SELFTEST_ONLY=generations:`.
 
 This page is the reference. Keep it in step with `Wire.swift` and `Messages.swift`.
 
@@ -18,7 +19,8 @@ This page is the reference. Keep it in step with `Wire.swift` and `Messages.swif
 - **No network listener, ever.** One Unix socket, in a 0700 directory.
 - **Terminal contents never go to disk or to the log.** Neither does a launch plan's
   environment, which holds the user's secrets: it travels on the socket only, and the daemon doesn't keep
-  it past the spawn (its C copy is zeroed). The only file the daemon writes besides its lock is the pane-id counter.
+  it past the spawn (its C copy is zeroed). The only files the daemon writes are its lock (its
+  generation and pid) and the pane-id counter.
   The journal and the since-detach bells and notifications (#116) live in its memory only, and are never logged.
 - **Kill only your own daemon, by pid.** The self-test starts its daemons on temporary paths with
   `--exit-with-client`, so a run can't leave daemons or shells behind. Never connect to, start or
@@ -28,18 +30,22 @@ This page is the reference. Keep it in step with `Wire.swift` and `Messages.swif
 
 | Path (under the daemon directory) | What |
 | --- | --- |
-| `daemon.sock` | The socket, mode 0600 |
-| `daemon.lock` | `flock`ed by the running daemon: one daemon per directory |
-| `pane-ids` | The last pane id handed out, as a decimal number (nothing else) |
+| `daemon-<10 hex>.sock` | A generation's socket, mode 0600 (`DaemonGeneration.fileStem`, see "Generations") |
+| `daemon-<10 hex>.lock` | `flock`ed by that generation's running daemon: one daemon per generation. Holds `generation <token>` and `pid <pid>` lines |
+| `pane-ids` | The last pane id handed out by any generation's daemon, as a decimal number (nothing else) |
+| `pane-ids.lock` | `flock`ed around each allocation, so daemons of several generations share the counter |
 
 The directory is `~/Library/Application Support/Dealer/daemon` normally
 (`DaemonPaths.standard()`), and a fresh `$TMPDIR/dealerd-…` directory for self-test and demo runs
-(`DaemonPaths.temporary()`). A socket path has at most 103 bytes.
+(`DaemonPaths.temporary()`). A socket path has at most 103 bytes. `DaemonPaths` is one
+generation's view of the directory: `socket` and `lock` are that generation's.
 
 ```
 dealer-daemon serve [--dir DIR] [--exit-with-client] [--max-behind BYTES] [--idle-exit SECONDS]
                     [--require-peer-uid UID] [--peer-requirement REQUIREMENT]
+                    [--test-version-string S] [--test-protocol-versions V,V…]
 dealer-daemon version            # "libghostty-vt <version>"; the self-test checks it against the pin
+dealer-daemon generation         # this build's generation token, "p1-83fb95624b04-dealer.2" (#118)
 dealer-daemon decode-snapshot    # GHOSTSNP on stdin → "GHOSTSNP <cols>x<rows>" and plain text (tests)
 dealer-daemon encode-snapshot --cols C --rows R   # VT on stdin → GHOSTSNP on stdout (tests, #113)
 dealer-daemon pty-exec …         # internal: the trampoline each pane's child runs
@@ -48,7 +54,8 @@ dealer-daemon pty-exec …         # internal: the trampoline each pane's child 
 - **Started on demand** by the app: `DaemonLauncher.spawn` (`posix_spawn` with
   `POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT`, stdio on `/dev/null` or a log file, cwd `/`),
   or `DaemonLauncher.connectOrSpawn`. It outlives the app (#110: ⌘Q and `kill -9` both verified).
-  Not a LaunchAgent (#107). A second daemon on the same directory finds the lock taken and exits 0.
+  Not a LaunchAgent (#107). A second daemon of the same generation on the same directory finds
+  the lock taken and exits 0; daemons of other generations run beside it.
 - **Exits by itself** when it holds no panes and no client is connected (after a second), and
   `--idle-exit` seconds (default 10) after starting if nobody connects. Exit records don't count
   as panes. SIGTERM and SIGINT kill every pane and exit.
@@ -56,6 +63,9 @@ dealer-daemon pty-exec …         # internal: the trampoline each pane's child 
   `--idle-exit`), it SIGHUPs every pane, SIGKILLs survivors after 3 s, and exits.
 - `--max-behind` (default 4 MiB): see "Flow control".
 - `--require-peer-uid` and `--peer-requirement` are test hooks. Both only make the daemon stricter.
+- `--test-version-string` and `--test-protocol-versions` are test hooks (#118): the daemon poses
+  as another build's generation (its socket and lock names, WELCOME, `status`). Its wire behavior
+  stays this build's. The self-test uses them to run "old" and "new" daemons side by side.
 - The log (stderr) holds lifecycle lines only: listening, spawned pane N (pid, tty), attached,
   exited, killed, refused peers.
 
@@ -117,26 +127,36 @@ anything else bumps the protocol version.
 | `0x85` | OUTPUT | daemon | raw program output (attached connections only) |
 | `0x86` | EVENT | daemon | JSON `DaemonEventMessage` |
 
-An unknown kind or an oversized frame is a protocol error: the reader closes the connection.
+A frame of an **unknown kind is skipped** whole (both sides, #118), so the framing holds; a
+sender uses a new kind only when the receiver advertised it (WELCOME `capabilities`). An
+oversized frame is a protocol error: the reader closes the connection.
 
 ## Handshake
 
 The client's first frame is a HELLO, within 5 s:
 
 ```json
-{"magic": "dealer-daemon", "protocolVersion": 1, "client": "Dealer"}
+{"magic": "dealer-daemon", "protocolVersion": 1, "protocolVersions": [1], "client": "Dealer"}
 ```
 
-The daemon answers with a WELCOME, or a REJECT and a close:
+`protocolVersion` is the client's native (highest) version, `protocolVersions` every version it
+speaks (#118; absent means `[protocolVersion]`, as a #114 client sends). The daemon picks the
+highest version both list and answers with a WELCOME, or a REJECT and a close:
 
 ```json
 {"protocolVersion": 1, "nonce": 1234567890123, "daemonPID": 4242,
- "vtVersion": "0.1.0-dealer.1+83fb95624b04", "signatureCheck": "off: the daemon is ad-hoc signed"}
+ "vtVersion": "0.1.0-dealer.2+83fb95624b04", "signatureCheck": "off: the daemon is ad-hoc signed",
+ "generation": "p1-83fb95624b04-dealer.2", "nativeProtocolVersion": 1, "capabilities": ["attach.vt"]}
 ```
+
+WELCOME's `protocolVersion` is the version chosen for this connection; `nativeProtocolVersion`
+and `vtVersion` give the daemon's generation (`DaemonWelcome.daemonGeneration`), and `generation`
+spells it out for display. `capabilities` lists optional features (`attach.vt`: attach with
+`format: "vt"`).
 
 | REJECT `reason` | Meaning |
 | --- | --- |
-| `protocol` | The daemon doesn't speak that version; `supportedVersions` lists what it does |
+| `protocol` | No version in common; `supportedVersions` lists the daemon's |
 | `magic` | Not a dealer-daemon client |
 | `peer` | The uid or signature check failed; `message` says which |
 
@@ -159,15 +179,16 @@ A REQUEST is `{"id": N, "op": "...", ...}`. The daemon answers with a REPLY carr
 | `status` | | `status` | Daemon pid, counts, signature check, last id, and the caller's pid and signing identifier as read from its audit token |
 | `text` | `pane` | `text` | The screen and scrollback as plain text, soft wraps joined (tests, the CLI later) |
 | `journal` | `pane`, `entry` | | The CLI's fallback while the app isn't answering (#116): keeps one hook or job call for the pane's next attach. See "While the app is away" |
-| `attach` | `pane`, `size`, optional `view`, `theme` | `pane`, `snapshotBytes`, `size`, optional `away` | Turns the connection into the pane's stream, below |
+| `attach` | `pane`, `size`, optional `view`, `theme`, `format` | `pane`, `snapshotBytes`, `size`, optional `away`, `format` | Turns the connection into the pane's stream, below. `format` `"vt"` (#118): the screen as VT instead of GHOSTSNP; the reply says `format: "vt"` (absent = GHOSTSNP) |
 | `resize` | `size`, optional `pane` | | On a stream: its pane. Else `pane` |
 | `theme` | `theme`, optional `pane` | | Same |
 | `view` | `view`, optional `pane` | | Same |
 | `detach` | | | Stream only. Closing the socket detaches too |
 
-`error.code`: `bad_request`, `no_such_pane`, `exited` (with `exit`: the pane's child exited and it
-kept no screen), `spawn_failed`, `attached` (that op isn't allowed on a stream), `not_attached`,
-`internal`.
+`error.code`: `bad_request` (also: the request doesn't decode), `unknown_op` (an op this daemon
+doesn't have, #118; the connection stays open), `no_such_pane`, `exited` (with `exit`: the pane's
+child exited and it kept no screen), `spawn_failed`, `attached` (that op isn't allowed on a
+stream), `not_attached`, `internal`.
 
 An attached connection may send `resize`, `theme`, `view`, `detach`, `kill`, `status` and `list`,
 and INPUT frames.
@@ -185,7 +206,7 @@ Then, in order:
    show (below).
 2. `snapshotBytes` bytes of SNAPSHOT frames: one GHOSTSNP snapshot (READY, history, FINISH),
    including any unfinished escape sequence (the terminal tracks a continuation of up to 8 MiB
-   from its first byte).
+   from its first byte). With `format: "vt"`, the screen as VT instead ("Attach as VT").
 3. EVENTs with the current state: `resized`, `title`, `pwd`, `process`, then `progress` and each
    `program_status` record if any, and `exited` if the child is gone. Title and pwd are in the
    snapshot too (#109 restores them); the events serve clients without a surface.
@@ -207,6 +228,9 @@ connection gets `replaced` and is closed. A detached pane counts as unfocused an
 | `exited` | `exit` (`exitCode`, `signal`, `runtimeMs`, `abnormal`) | The child exited; no program output follows |
 | `overflow` | | The client fell too far behind; the daemon closes the connection |
 | `replaced` | | Another connection attached to the pane; the daemon closes this one |
+
+A client skips an EVENT whose `type` it doesn't know (after checking the nonce), so new event
+types are additive (#118).
 
 The remote surface gets foreground pid and tty name from `process` (#113 pushes them into the
 surface with `ghostty_surface_io_set_process_info`). The pty's fd never leaves the daemon.
@@ -337,10 +361,127 @@ shell that survives app relaunches keeps its `DEALER_PANE_ID` and a new pane nev
 (`StableID` restarts at 1 on every launch). Build the plan with an id from `allocate_ids` (its
 `DEALER_PANE_ID`), then `spawn` with that `pane`. Only the counter is stored.
 
+## Generations (#118)
+
+After a Dealer update, a daemon from the old build may still hold panes. A **generation** is
+(protocol version, Ghostty commit, runtime-patch marker), written as a token:
+`p1-83fb95624b04-dealer.2` (`unknown` for a build without a commit, `stock` without a marker).
+The daemon takes it from its native protocol version and libghostty-vt's version string
+(`0.1.0-<marker>+<commit>`), the app from `DaemonWire.protocolVersion` and GhosttyKit's
+(`1.4.0-<marker>+<commit>`; the X.Y.Z is ignored, so both libraries of one build agree).
+
+- **One daemon per generation**, all in the one daemon directory. A generation's files are named
+  `daemon-<the first 10 hex digits of SHA-256(token)>.sock`/`.lock` (a hash keeps a `$TMPDIR`
+  socket path under 103 bytes). **This naming is frozen**: every build must name the same
+  generation's files the same way. The lock file holds the token, so `dealer daemon list` can name
+  each one.
+- **Pane ids are unique across generations**: `pane-ids` is shared, and every allocation takes
+  `pane-ids.lock` and reads the file afresh.
+- **New panes always go to the app's own generation** (`PersistentPanes.paths`). An old daemon
+  gets no new work and exits by the usual rule (no panes and no clients, after a second) once its
+  last pane closes. The app closes its control connections to old daemons after restore
+  (`orphans()`), so only the panes' own streams keep one alive.
+- **At restore** the app lists its own daemon's panes, then connects to every other generation's
+  socket in the directory (`DaemonPaths.generationSockets()`; a stale one just refuses the
+  connection) and lists theirs. session.json records each pane's generation
+  (`DaemonPaneSnapshot.generation`), but a pane is found by its id in whichever daemon holds it;
+  panes no window names go to the Recovered workspace as usual. Each `DaemonPaneSession` keeps its
+  `DaemonEndpoint` (generation and attach format) for resyncs and kills.
+
+### The compatibility rule
+
+1. **Protocol:** a client and a daemon talk at the highest version both list (HELLO
+   `protocolVersions`, WELCOME `protocolVersion`), or the daemon refuses with REJECT `protocol`.
+   No version in common: the app leaves that daemon's panes alone (logged), and starts fresh
+   shells for the session's panes there.
+2. **Snapshots:** the app creates surfaces from a daemon's GHOSTSNP snapshots only when the
+   daemon's Ghostty commit **and** runtime marker equal its own, both known
+   (`DaemonGeneration.readsSnapshots`). The snapshot format has no compatibility guarantee across
+   commits (#109), and the runtime patch can change it.
+3. **Otherwise, VT:** the app attaches with `format: "vt"` (the daemon must list `attach.vt`; every
+   daemon from #118 on does) and gets the screen as plain VT, then the stream as usual.
+
+So after an update that moves the Ghostty pin or the marker, old panes keep running and show up
+through VT; after one that only adds to protocol 1, nothing changes at all (same generation).
+
+### Attach as VT
+
+`attach` with `format: "vt"` sends, in place of the snapshot, the pane's title (OSC 2) and its
+active screen with scrollback from libghostty-vt's VT formatter (`include/ghostty/vt/formatter.h`):
+content with styles and hyperlinks, soft-wrapped lines whole (so another width rewraps them),
+trailing blank rows kept (so the cursor lands where it was), then the modes that differ from the
+defaults, scrolling region, tab stops, keyboard modes, OSC 7, cursor position and style, charsets
+and kitty keyboard state. Not the palette: the client keeps its own theme. Then the same events,
+OUTPUT and queries as a snapshot attach. The client feeds the bytes to a fresh remote surface as
+its first output (`DaemonPaneSession.start`).
+
+- The cursor positions count from the screen's top, so the bytes must be parsed at the grid they
+  were formatted at. A new surface's terminal takes its laid-out grid only after a coalesced
+  resize, so the app waits for that resize (or half a second) and attaches again at the
+  surface's grid when it differs from the first attach's (nothing was fed yet).
+- Not carried: the primary screen's history while the alternate screen is active (the formatter
+  formats the active screen), an escape sequence the program left unfinished (its rest arrives as
+  output), and anything else a GHOSTSNP snapshot carries beyond the screen (kitty images, for
+  one). The program redraws on its next resize anyway.
+
+### Stability: what an older or newer peer may rely on
+
+From #118 on, these hold in every build, so today's daemons can serve future apps and the other
+way round:
+
+- **The HELLO layout**: kind `0x01`, JSON with `magic` (`"dealer-daemon"`) and `protocolVersion`.
+  Newer fields are optional.
+- **The WELCOME layout**: kind `0x81`, JSON with `protocolVersion` (the chosen one), `nonce`,
+  `daemonPID` and `vtVersion`. **REJECT** is kind `0x82` with `reason` and `message`, and
+  `protocol` carries `supportedVersions`. A client never gets an answer it can't parse: it's
+  either a WELCOME at a version it offered or a clean REJECT.
+- **Unknown things are skipped, never fatal**: frame kinds (both sides), EVENT types (clients),
+  JSON keys (both). An unknown op gets error `unknown_op` and the connection stays usable.
+- **Additive changes don't bump the version**: new optional fields, ops, event types and
+  capabilities. A peer uses something new only when the other side advertised it
+  (`capabilities`), or when an `unknown_op` answer is acceptable.
+- **Protocol 1's VT attach is a promise**: any app that still lists 1 in its HELLO can show and
+  drive any protocol-1 daemon's panes, whatever its Ghostty, with `list`, `attach` with
+  `format: "vt"`, INPUT, `resize`, `view`, `theme`, `kill` and `detach`, and the stream's
+  OUTPUT and `exited`/`overflow`/`replaced` events. A version bump keeps 1 in
+  `DaemonWire.supportedVersions` as long as protocol-1 daemons may still hold panes.
+- **The file naming** of "Generations", and the shared `pane-ids` counter with its lock.
+
+A change that can't keep these is a new protocol version, and the app must keep speaking 1 beside
+it until no protocol-1 daemon can be left.
+
+### Later, not built: handing ptys to the new daemon (`SCM_RIGHTS`)
+
+Instead of serving old panes through VT until they close, an old daemon could hand them to the
+new generation's daemon: the new daemon asks for them over the socket, and the old one sends each
+pty master with `sendmsg(SCM_RIGHTS)` plus what it knows (pane id, child pid, process group, size,
+title, pwd, start time, the plan's `waitAfterCommand`/`abnormalExitMs`), then its VT-formatted
+screen to seed the new daemon's terminal (the snapshot format may not match). The new daemon reads
+the master from then on, and the old one exits once it has handed over its last pane. Panes would
+then get snapshots again, and old daemons would go away at once.
+
+The open problem: **the new daemon isn't the children's parent**, so it can't `waitpid` them,
+gets no SIGCHLD, and can't read their exit status. Options, none free:
+
+- Notice the exit another way: `kqueue` `EVFILT_PROC` with `NOTE_EXIT` reports *that* a
+  non-child exited, but `NOTE_EXITSTATUS` (the status in the event's `data`) is valid only for
+  children (kqueue(2)), so the code and signal are lost. Enough for "the pane ended", not for the
+  exit screen's status or a job's outcome.
+- Keep the old daemon as a thin reaper that waits on its children and forwards each exit status
+  (and the zombie's reaping) to the new daemon: it then never exits while its children live.
+- Make the children survive a reparent: the old daemon exits after the handoff, launchd adopts
+  the children and reaps them, and the exit status is lost. "Process exited" screens and job
+  outcomes (`dealer run`) would need another source, such as a wrapper between the daemon and the
+  shell that reports the status over a pipe the new daemon also receives.
+
+Also to solve: the `pty-exec` trampoline made the old daemon's pty the children's controlling
+terminal, which a passed fd keeps; the session leader stays the child, so SIGHUP on close still
+works through `killpg`. Process-group lookups (`tcgetpgrp`) work on the passed master.
+
 ## The Swift client
 
 ```swift
-let conn = try DaemonLauncher.connectOrSpawn(executable: daemonPath, paths: .standard(), client: "Dealer")
+let conn = try DaemonLauncher.connectOrSpawn(executable: daemonPath, paths: .standard(generation: gen), client: "Dealer")
 let id = try conn.allocateIDs(1)[0]
 try conn.spawn(id: id, plan: plan, terminal: terminalConfig)
 let attachment = try conn.attach(pane: id, size: grid, view: view, theme: theme)
@@ -367,10 +508,11 @@ stream.detach()                 // or stream.kill()
   stream alive until it's out, so `kill()`/`detach()` (or input) right before the last reference
   goes still reaches the daemon (#116; it used to close the socket unsent, #115).
 - `DaemonPaths`, `DaemonLauncher.spawn`, `DaemonLauncher.connectOrSpawn`: where the daemon lives
-  and how to start it.
+  and how to start it. `DaemonGeneration`: a build's generation, its token and file stem, and the
+  snapshot rule.
 
 ## Not here yet
 
 Left to later issues, with hooks in place: the app side of persistent panes (#115: lifecycle,
-session.json, mapping `LaunchPlan` → `DaemonLaunchPlan`, generations), lazy attach and the CLI (#117), and daemon upgrades across builds (#118: the snapshot format has
-no compatibility guarantee, so the app and the daemon must come from the same Ghostty pin).
+session.json, mapping `LaunchPlan` → `DaemonLaunchPlan`) and lazy attach and the CLI (#117).
+Upgrades across builds are "Generations" (#118).

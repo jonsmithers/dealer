@@ -60,7 +60,9 @@ final class Daemon {
     private var refused: [ObjectIdentifier: ClientConnection] = [:]
     private var everHadClient = false
     private let ids: PaneIDStore
-    private var idleCheckPending = false
+    /// When the next scheduled idle check runs. A sooner one is still scheduled (#118: the start's
+    /// `--idle-exit` check used to swallow the 1 s check after a last pane closed).
+    private var idleCheckAt: DispatchTime?
     private var shuttingDown = false
     /// Killed children not reaped yet: SIGKILLed if they outlive the hangup.
     private var stragglers: Set<pid_t> = []
@@ -405,11 +407,12 @@ final class Daemon {
 
     /// With no panes and no clients the daemon has nothing to do: it exits (#114).
     private func scheduleIdleCheck(after seconds: TimeInterval) {
-        guard !idleCheckPending else { return }
-        idleCheckPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+        let at = DispatchTime.now() + seconds
+        if let pending = idleCheckAt, pending <= at { return }
+        idleCheckAt = at
+        DispatchQueue.main.asyncAfter(deadline: at) { [weak self] in
             guard let self else { return }
-            self.idleCheckPending = false
+            if self.idleCheckAt == at { self.idleCheckAt = nil }
             guard self.clients.isEmpty else { return }
             if self.options.exitWithClient && !self.everHadClient {
                 log("no client connected within \(Int(self.options.idleExit)) s (--exit-with-client): shutting down")

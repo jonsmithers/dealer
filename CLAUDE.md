@@ -161,6 +161,7 @@ The GitHub repo is `jonsmithers/dealer`.
   you started by pid (it outlives the app by design). `scripts/test-persist-relaunch.sh` does all
   that (~20 s; it quits through `NSRunningApplication.terminate`, i.e. `applicationShouldTerminate`,
   and removes the default `dealer.sock` it may have taken when no Dealer of the user's was running). Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes".
+- **Daemon generations (#118, docs/daemon-protocol.md "Generations"):** one daemon per (protocol, Ghostty commit, marker) in the one directory (`daemon-<hash>.sock/.lock`, shared `pane-ids`); old daemons' panes attach with snapshots only at the same commit+marker, else as VT. Test "old builds" with the daemon's `--test-version-string`/`--test-protocol-versions` and `PersistentPanes.versions`, never a second pin; `DEALER_SELFTEST_ONLY=generations:`. The frozen handshake/receive rules ("Stability") bind every protocol change.
 - **Real Claude Code runs:** never against the user's `~/.claude`. Set `CLAUDE_CONFIG_DIR` to a
   scratch directory; auth still works, and transcripts land there instead of
   `~/.claude/projects`. Pre-set `hasCompletedOnboarding` and the project's
