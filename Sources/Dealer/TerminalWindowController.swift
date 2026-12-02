@@ -566,6 +566,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         finishChange(focus: node.leaves.first, change: .movePane)
     }
 
+    /// Move a pane (or group) to a full-length strip along one edge of its tab, as kitty's
+    /// `move_to_screen_edge` does (#125); the rest of the tab keeps its shape beside it. False when the
+    /// node is the whole tab. One that already is that strip stays put and counts as done.
+    @discardableResult
+    func moveToEdge(_ node: Node<Pane>, side: Side) -> Bool {
+        guard let loc = node.leaves.first.flatMap({ locate($0) }), node !== loc.tab.root else { return false }
+        if node.parent === loc.tab.root, loc.tab.root.axis == side.axis, node.isFirstChild == side.isLeading { return true }
+        detach(node: node, from: loc.tab, in: loc.deck)
+        loc.tab.root = Node.insert(node, beside: loc.tab.root, side: side, root: loc.tab.root)
+        zoom = nil
+        finishChange(focus: node.leaves.first, change: .movePane)
+        return true
+    }
+
     /// Drop a pane on the centre of another pane: they trade places.
     func swap(_ a: Pane, _ b: Pane) {
         guard a !== b, let la = locate(a), let lb = locate(b) else { return }
@@ -1198,6 +1212,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         guard let deck = focusedDeck, fold(deck) else { return NSSound.beep() }
     }
 
+    /// Layout › Move to Edge: the item's tag picks the edge (`moveToEdgeSides`, 1-based).
+    static let moveToEdgeSides: [Side] = [.left, .right, .top, .bottom]
+
+    @objc func moveToEdgeFromMenu(_ sender: NSMenuItem) {
+        guard Self.moveToEdgeSides.indices.contains(sender.tag - 1),
+              let node = selection ?? focusedPane.flatMap({ locate($0)?.node }),
+              moveToEdge(node, side: Self.moveToEdgeSides[sender.tag - 1]) else { return NSSound.beep() }
+    }
+
     @objc func selectParent(_ sender: Any?) {
         guard let base = selection ?? focusedPane.flatMap({ locate($0)?.node }), let parent = base.parent else {
             return NSSound.beep()
@@ -1294,7 +1317,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         case #selector(promoteToDeck(_:)):
             guard let node = selection ?? focusedPane.flatMap({ locate($0)?.node }), let loc = node.leaves.first.flatMap({ locate($0) }) else { return false }
             return node !== loc.tab.root || loc.deck.tabs.count > 1
-        case #selector(moveToNewTab(_:)):
+        case #selector(moveToNewTab(_:)), #selector(moveToEdgeFromMenu(_:)):
             guard let node = selection ?? focusedPane.flatMap({ locate($0)?.node }), let loc = node.leaves.first.flatMap({ locate($0) }) else { return false }
             return node !== loc.tab.root
         default: return validateWorkspaceMenuItem(item) ?? true

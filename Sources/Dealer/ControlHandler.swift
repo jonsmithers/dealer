@@ -29,6 +29,7 @@ enum ControlHandler {
             case "read": result = try read(args, ctx)
             case "focus": result = try focus(args, ctx)
             case "resize": result = try resize(args, ctx)
+            case "move": result = try move(args, ctx)
             case "rename": result = try rename(args, ctx)
             case "color": result = try color(args, ctx)
             case "notify": result = try notify(args, ctx)
@@ -729,6 +730,21 @@ enum ControlHandler {
         split.set(split.first ? share : 1 - share)
         loc.wc.layoutNow()
         return ["share": Double(share), "axis": split.axis == .row ? "width" : "height"]
+    }
+
+    // MARK: - move
+
+    /// Moves a pane to a full-length strip along one edge of its tab (`edge`: left, right, up or
+    /// down), as Layout › Move to Tab Edge does. Already there is not an error.
+    static func move(_ args: [String: Any], _ ctx: Context) throws -> [String: Any] {
+        let loc = try resolve(args["target"], ctx)
+        guard let edge = args["edge"] as? String else { throw Failure(message: "move needs --edge left, right, up or down") }
+        let side = try parseSide(edge)
+        guard let pane = loc.focusPane, let node = loc.wc.locate(pane)?.node else { throw Failure(message: "no pane to move") }
+        guard loc.wc.moveToEdge(node, side: side) else {
+            throw Failure(message: "pane \(pane.id) is the only pane in its tab")
+        }
+        return ids(pane)
     }
 
     // MARK: - rename

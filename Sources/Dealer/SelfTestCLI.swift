@@ -481,6 +481,30 @@ extension TerminalWindowController {
         // Cancel), and the tab is gone when the reply arrives.
         var closeTabBusy = false
         var closeTabReply: [String: Any]?
+        var moved: [String] = []
+        var moveErrors: [Any?] = []
+        t.step("cli: move --edge makes a pane a full-length strip of its tab (#125); already there is a no-op", nil, {
+            all(moved == ["Row(m2, Row(m0, m1))", "Row(m2, Row(m0, m1))", "Col(Row(m2, m1), m0)", "Row(m1, Col(m2, m0))"]
+                    ? nil : "left, left again, down, then m1 left gave \(moved)",
+                moveErrors.allSatisfy { $0 != nil } ? nil : "a lone pane and a bad edge should fail, got \(moveErrors)")
+        }) {
+            // A tab of its own: Row(m0, Col(m1, m2)).
+            created(call("create", ["type": "tab", "target": "\(ids["c0"] ?? 0)", "focus": false]), "m0")
+            moveErrors = [call("move", ["target": "\(ids["m0"] ?? 0)", "edge": "left"]) == nil ? lastError : nil]
+            created(call("create", ["target": "\(ids["m0"] ?? 0)", "side": "right", "focus": false]), "m1")
+            created(call("create", ["target": "\(ids["m1"] ?? 0)", "side": "down", "focus": false]), "m2")
+            func tab() -> String {
+                func d(_ n: Node<Pane>) -> String { n.leaf.map(t.name) ?? "\(n.axis == .row ? "Row" : "Col")(\(d(n.a!)), \(d(n.b!)))" }
+                return self.locate(t.pane("m0")).map { d($0.tab.root) } ?? "gone"
+            }
+            for (pane, edge) in [("m2", "left"), ("m2", "left"), ("m0", "down"), ("m1", "left")] {
+                call("move", ["target": "\(ids[pane] ?? 0)", "edge": edge])
+                moved.append(lastError ?? tab())
+            }
+            moveErrors.append(call("move", ["target": "\(ids["m0"] ?? 0)", "edge": "sideways"]) == nil ? lastError : nil)
+            lastError = nil
+            if let tab = self.locate(t.pane("m0"))?.tab { self.close(tab: tab) }
+        }
         var closeTabStillThere = false
         var closeTabAsked: [String] = []
         t.step("cli: close tab:N with a busy pane closes it without asking, before replying (#60)", nil, {

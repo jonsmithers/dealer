@@ -200,6 +200,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // ⇧⌘T: the focused pane (or selected group) leaves its split for a tab of its own, next to
             // its old one. Uppercase "T" carries the shift, so plain ⌘T stays New Tab.
             item("Move to New Tab", #selector(TerminalWindowController.moveToNewTab(_:)), "T"),
+            {
+                // The focused pane (or selected group) becomes a full-length strip along that edge of
+                // its tab (#125). No keys: bind `dealer move --edge` instead.
+                let menu = NSMenu(title: "Move to Tab Edge")
+                for (n, title) in ["Left", "Right", "Top", "Bottom"].enumerated() {
+                    menu.addItem(item(title, #selector(TerminalWindowController.moveToEdgeFromMenu(_:)), tag: n + 1))
+                }
+                let i = NSMenuItem(title: "Move to Tab Edge", action: nil, keyEquivalent: "")
+                i.submenu = menu
+                return i
+            }(),
             item("Fold Deck", #selector(TerminalWindowController.foldDeck(_:)), "f", [.command, .shift]),
             item("Select Parent Split", #selector(TerminalWindowController.selectParent(_:)), arrow(NSUpArrowFunctionKey), [.command, .shift]),
             .separator(),

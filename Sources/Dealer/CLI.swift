@@ -6,7 +6,7 @@ import Foundation
 enum CLI {
     static let commands: Set<String> = [
         "identify", "list", "ls", "find", "create", "new", "send-text", "send", "read", "focus", "resize",
-        "rename", "color", "notify", "status", "close", "run", "job-done", "agent-session", "diagnose", "events", "daemon", "help", "--help", "-h",
+        "move", "rename", "color", "notify", "status", "close", "run", "job-done", "agent-session", "diagnose", "events", "daemon", "help", "--help", "-h",
     ]
 
     /// True when this process should act as the CLI rather than launch the app.
@@ -38,6 +38,8 @@ enum CLI {
                                                  --wait: until RE matches it (exit 1 after S s, def. 10)
       focus [TARGET]                             focus a pane/tab/deck/workspace/window
       resize [-t T] [--axis width|height] (--to 0.3|30% | --by +5|-3|+10%)
+      move [-t T] --edge left|right|up|down      make the pane a full-length strip along that edge
+                                                 of its tab
       rename [-t T] [--tab | --workspace] [TITLE]  empty title follows the terminal again
       color [-t T] [--tab | --workspace] COLOR|none  swatch name or number, or #rrggbb
       notify [-t T] [--state unread|done|waiting|failed|none] [--hold] [--title T] [--body B]
@@ -200,6 +202,7 @@ enum CLI {
             "read": target.union(["--scrollback", "--lines", "--wait", "--timeout"]),
             "focus": target,
             "resize": target.union(["--axis", "--to", "--by", "--increment"]),
+            "move": target.union(["--edge"]),
             "rename": target.union(["--tab", "--workspace", "--pane"]),
             "color": target.union(["--tab", "--workspace", "--pane"]),
             "notify": target.union(["--state", "--hold", "--title", "--body", "--internal-log-source"]),
@@ -290,6 +293,7 @@ enum CLI {
             case "--axis": a["axis"] = try val()
             case "--to": a["to"] = try val()
             case "--by", "--increment": a["by"] = try val()
+            case "--edge": a["edge"] = try val()
             case "--tab": a["level"] = "tab"; a["placement"] = "tab"
             case "--split": a["placement"] = "split"
             case "--keep": a["close"] = false
@@ -380,7 +384,7 @@ enum CLI {
         case "status":
             guard positional.count == 1 else { throw Usage(message: "status takes one state: idle, working, done, blocked, error or clear") }
             a["state"] = positional[0]
-        case "identify", "list", "find", "resize", "diagnose", "events":
+        case "identify", "list", "find", "resize", "move", "diagnose", "events":
             if !positional.isEmpty { throw Usage(message: "unexpected argument '\(positional[0])'") }
         default:
             throw Usage(message: "unknown command '\(cmd)' (see dealer help)")
@@ -444,7 +448,7 @@ enum CLI {
             return (r["panes"] as? [Int] ?? []).map { "\($0)\n" }.joined()
         case "list":
             return tree(r)
-        case "resize":
+        case "resize", "move":
             return ""
         case "agent-session":
             guard let s = r["session"] as? [String: Any], let agent = s["agent"], let id = s["id"] else { return "" }
