@@ -198,7 +198,7 @@ starts in your `working-directory`. Restored sessions keep each pane's saved dir
 | ⌃⇧R | Rename the active workspace |
 | ⌃⌘W | Close workspace |
 | ⌃⌘] / ⌃⌘[ | Next / previous workspace |
-| ⌘B | Show / hide the workspace sidebar (sidebar mode only) |
+| ⌘/ | Show / hide the workspace sidebar (sidebar mode only) |
 | ⌘⇧U | Jump to the next pane that needs attention |
 | ⌥⌘A / ⌥⇧⌘A | New agent pane / in a new git worktree |
 | ⌘⇧A | **Go to Pane**: search panes in every window by title, tab or workspace name, and focus one |
@@ -206,7 +206,7 @@ starts in your `working-directory`. Restored sessions keep each pane's saved dir
 | ⌘⇧, | **Reload Configuration**: the ghostty config (colors, font, …) and settings.toml, live |
 
 These menu shortcuts win over Ghostty keybinds, so a `keybind` in your Ghostty config on one of
-these keys never fires. Ghostty has no default ⌘B binding, but a `keybind = cmd+b=…` of yours is
+these keys never fires. Ghostty has no default ⌘/ binding, but a `keybind = cmd+/=…` of yours is
 shadowed by the sidebar toggle. Like ⌃1–9, ⌃⇧R is taken before the terminal, so programs that
 read it apart from ⌃R (with the kitty keyboard protocol) never see it.
 
@@ -231,7 +231,7 @@ Workspaces are listed in a sidebar on the left: number, working marks, name, att
 with the focused pane's agent state, cwd and branch. Click a row to switch, double-click (or ⌃⇧R) to
 rename, right-click for a menu, middle-click to close, drag to reorder, "New Workspace" to add.
 It shows by itself once a window has two workspaces; the toggle right of the traffic lights (or
-⌘B) hides or shows it, and that choice is remembered per window. The Workspace menu also moves
+⌘/) hides or shows it, and that choice is remembered per window. The Workspace menu also moves
 the focused pane, tab or deck to another workspace or a new one, and reorders workspaces.
 
 To put the switcher in the top bar instead, as numbered pills right of the traffic lights, pick
@@ -239,7 +239,7 @@ To put the switcher in the top bar instead, as numbered pills right of the traff
 [settings.toml](#settings); `sidebar` is the default). The change applies to every open window at
 once. Pills do the same things as rows: click, double-click to rename, right-click, middle-click
 to close, drag to reorder, "+" to add, and take pane/tab drops. In top-bar mode the sidebar and
-its toggle are gone and ⌘B is disabled; each window's sidebar choice is kept for when you switch
+its toggle are gone and ⌘/ is disabled; each window's sidebar choice is kept for when you switch
 back.
 
 ### Tabs in the titlebar

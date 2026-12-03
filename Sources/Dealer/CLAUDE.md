@@ -350,7 +350,7 @@
   `WorkspaceBarView` pills in the titlebar row. `isSidebarVisible` is false in top mode *without*
   touching `sidebarPreference`, so switching back restores each window's choice. Never clear or
   rewrite `sidebarPreference` on a mode change. `layoutWorkspaceBar()` runs from
-  `layoutWorkspaceSidebar()`; the toggle is hidden and ⌘B disabled in top mode.
+  `layoutWorkspaceSidebar()`; the toggle is hidden and ⌘/ disabled in top mode.
 - Both switchers conform to `WorkspaceDropTargets`; DragController asks
   `visibleWorkspaceSwitchers`, before the edge bands (the pills lie in the titlebar row, which is
   otherwise the top-edge promote band). A new switcher style only needs to conform.
@@ -415,7 +415,7 @@
   nil-target menu item with that action never reached us (#13); hence `toggleWorkspaceSidebar(_:)`.
   Check with `NSWindow.instancesRespond(to:)` when adding a menu action.
 - Self-test runs usually aren't the active app, so there is no key window and AppKit routes a
-  nil-target menu action nowhere. `pressCmdB` in `SelfTestSwitcher.swift` uses `NSApp.sendEvent` when
+  nil-target menu action nowhere. `pressCmdSlash` in `SelfTestSwitcher.swift` uses `NSApp.sendEvent` when
   the run is active; otherwise it sends the key through the window and SurfaceView to the menu, then
   resolves the action from SurfaceView up the responder chain as AppKit does. It never re-targets the item.
 - Workspaces restored but never shown still have their deck views in the window: `sizeParked` (#45)

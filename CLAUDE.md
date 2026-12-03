@@ -340,7 +340,7 @@ Invariants: `Sources/Dealer/CLAUDE.md`, "Persistent panes"; the wire format:
   `SelfTestConfirmPopover.swift` (`close popover:`) shows the popover for real through
   `Confirmation.asksForTest`.
 - **Display asleep:** with the screen locked *and* the display asleep (no active displays,
-  `displaysleep` is 10 min here), click/drag/menu-key steps fail: sometimes only ⌘B (88), sometimes a
+  `displaysleep` is 10 min here), click/drag/menu-key steps fail: sometimes only ⌘/ (88), sometimes a
   block of ~21 (sidebar, switcher, titlebar tabs, edge split) followed by a crash. This explains
   the "intermittent failure block". The runner prints `SELFTEST NOTE: display asleep, screen locked` at start and
   `(environment: …)` on each failure; treat such a run as not verified and rerun on an awake screen.

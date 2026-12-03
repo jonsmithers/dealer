@@ -2,7 +2,7 @@ import AppKit
 
 /// The workspace switcher (#6): a collapsible column on the left of the window listing its
 /// workspaces top to bottom, plus a "New Workspace" row. Collapsed means fully hidden; the
-/// `SidebarToggleButton` in the titlebar row (and ⌘B) brings it back.
+/// `SidebarToggleButton` in the titlebar row (and ⌘/) brings it back.
 ///
 /// Click a row to switch, double-click to rename, right-click for a menu, middle-click to close,
 /// drag to reorder. Panes and tabs dragged onto a row move to that workspace (DragController).
@@ -397,7 +397,7 @@ final class SidebarToggleButton: FlippedView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        toolTip = "Show or Hide Workspace Sidebar (⌘B)"
+        toolTip = "Show or Hide Workspace Sidebar (⌘/)"
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
 
@@ -444,7 +444,7 @@ extension TerminalWindowController {
     }
 
     /// Not `toggleSidebar(_:)`: NSWindow implements that selector, and it sits ahead of this
-    /// controller in the responder chain, so a nil-target menu item (⌘B) would never get here (#13).
+    /// controller in the responder chain, so a nil-target menu item (⌘/) would never get here (#13).
     @objc func toggleWorkspaceSidebar(_ sender: Any?) {
         guard WorkspaceSwitcher.style == .sidebar else { return NSSound.beep() }
         sidebarPreference = !isSidebarVisible

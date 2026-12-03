@@ -21,11 +21,11 @@ extension TerminalWindowController {
         func toggleEnabled() -> Bool {
             validateWorkspaceMenuItem(NSMenuItem(title: "", action: #selector(toggleWorkspaceSidebar(_:)), keyEquivalent: "")) ?? true
         }
-        /// #13: a ⌘B keystroke into a terminal pane, the way a real one travels (`pressMenuKeyForTest`,
+        /// #13: a ⌘/ keystroke into a terminal pane, the way a real one travels (`pressMenuKeyForTest`,
         /// SelfTestShortcuts.swift). A chain member that also answers the selector (NSWindow has its
-        /// own `toggleSidebar:`) wins. Returns whether the item ⌘B matched was enabled for its target.
-        @discardableResult func pressCmdB() -> Bool {
-            pressMenuKeyForTest("b", .command, keyCode: 11, surface: (self.focusedPane ?? t.pane("srv")).surface)
+        /// own `toggleSidebar:`) wins. Returns whether the item ⌘/ matched was enabled for its target.
+        @discardableResult func pressCmdSlash() -> Bool {
+            pressMenuKeyForTest("/", .command, keyCode: 44, surface: (self.focusedPane ?? t.pane("srv")).surface)
         }
 
         var before = ""
@@ -44,17 +44,17 @@ extension TerminalWindowController {
             self.sidebarPreference = true
             self.layoutNow()
         }
-        t.step("switcher: ⌘B (main menu key equivalent) hides the sidebar", nil, {
-            all(problem, sb.isHidden && self.sidebarPreference == false ? nil : "⌘B should hide the sidebar",
+        t.step("switcher: ⌘/ (main menu key equivalent) hides the sidebar", nil, {
+            all(problem, sb.isHidden && self.sidebarPreference == false ? nil : "⌘/ should hide the sidebar",
                 near(self.deckArea.minX, g, "deck area minX"))
         }) {
-            problem = pressCmdB() ? nil : "⌘B should match an enabled Show/Hide Workspace Sidebar item"
+            problem = pressCmdSlash() ? nil : "⌘/ should match an enabled Show/Hide Workspace Sidebar item"
         }
-        t.step("switcher: ⌘B shows it again", nil, {
-            all(!sb.isHidden && self.sidebarPreference == true ? nil : "⌘B should show the sidebar",
+        t.step("switcher: ⌘/ shows it again", nil, {
+            all(!sb.isHidden && self.sidebarPreference == true ? nil : "⌘/ should show the sidebar",
                 near(self.deckArea.minX, g + w + g, "deck area minX"))
         }) {
-            pressCmdB()
+            pressCmdSlash()
         }
         t.step("switcher: going to top bar is live; tree and surfaces untouched, decks widen", nil, {
             all(expect(before),
@@ -70,12 +70,12 @@ extension TerminalWindowController {
             srvSurface = t.pane("srv").surface.surface
             Settings.workspaceSwitcher = .top
         }
-        t.step("switcher: ⌘B is disabled in top-bar mode and does nothing", nil, {
-            all(problem, toggleEnabled() ? "⌘B should be disabled" : nil,
-                self.sidebarPreference == true && sb.isHidden && !bar.isHidden ? nil : "⌘B must not change anything",
+        t.step("switcher: ⌘/ is disabled in top-bar mode and does nothing", nil, {
+            all(problem, toggleEnabled() ? "⌘/ should be disabled" : nil,
+                self.sidebarPreference == true && sb.isHidden && !bar.isHidden ? nil : "⌘/ must not change anything",
                 near(self.deckArea.minX, g, "deck area minX"))
         }) {
-            problem = pressCmdB() ? "the ⌘B item should be disabled" : nil
+            problem = pressCmdSlash() ? "the ⌘/ item should be disabled" : nil
         }
         t.step("switcher: clicking a pill switches workspace", nil, { expect("1:Deck0[*srv, Row(srv2, edit)] | *2:Deck0[*t2]") }) {
             if let b = bar.button(at: 1) { self.clickForTest(b) }
@@ -104,7 +104,7 @@ extension TerminalWindowController {
                 near(self.deckArea.minX, g + w + g, "deck area minX"),
                 t.pane("srv").surface.surface == srvSurface ? nil : "srv's surface was replaced",
                 PixelProbe.hasWaitingDot(sb.row(at: 0)) ? nil : "workspace 1's row should have the large waiting dot (#91)",
-                toggleEnabled() ? nil : "⌘B should be enabled again")
+                toggleEnabled() ? nil : "⌘/ should be enabled again")
         }) {
             Settings.workspaceSwitcher = .sidebar
         }
